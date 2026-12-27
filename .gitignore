@@ -1,0 +1,8 @@
+node_modules/
+data/
+.env
+*.db
+*.db-*
+packs/private/
+packs/local/
+.DS_Store

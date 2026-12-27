@@ -1,0 +1,1 @@
+{"description":"和你的 Muse 面对面闲聊：同一个她（他），另一个入口。角色档案、十种表情、共享记忆，开箱即聊。","engines":{"node":">=22"},"license":"MIT","name":"muse-talk","scripts":{"start":"node src/server.js","test":"node --test test/*.test.js"},"type":"module","version":"0.1.0"}
