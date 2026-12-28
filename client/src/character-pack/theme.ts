@@ -20,6 +20,9 @@ export const themeCss = `
   --bubble-line: rgba(232, 240, 224, 0.2);
   --bubble-sheen: linear-gradient(135deg, rgba(255, 255, 255, 0.12), rgba(255, 255, 255, 0.03) 42%, rgba(232, 201, 138, 0.08));
   --bubble-shadow: 0 16px 40px rgba(0, 0, 0, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.14);
+  /* 她的气泡阴影跟着泡体+尖的轮廓走（drop-shadow），玻璃半透明，
+     阴影色给足一点才压得住。 */
+  --bubble-drop: drop-shadow(0 16px 30px rgba(0, 0, 0, 0.45));
   --shade: linear-gradient(rgba(8, 14, 10, 0.42), transparent 24%, transparent 54%, rgba(8, 14, 10, 0.72));
   --light: transparent;
   --portrait-filter: none;
@@ -36,6 +39,7 @@ export const themeCss = `
   --bubble-line: rgba(250, 240, 220, 0.22);
   --bubble-sheen: linear-gradient(135deg, rgba(255, 240, 210, 0.15), rgba(255, 240, 210, 0.03) 42%, rgba(232, 201, 138, 0.1));
   --bubble-shadow: 0 16px 40px rgba(20, 16, 6, 0.36), inset 0 1px 0 rgba(255, 240, 210, 0.16);
+  --bubble-drop: drop-shadow(0 16px 30px rgba(20, 16, 6, 0.45));
   --shade: linear-gradient(rgba(34, 28, 14, 0.35), transparent 24%, transparent 54%, rgba(26, 22, 10, 0.74));
   --light: radial-gradient(120% 90% at 82% 46%, rgba(255, 190, 110, 0.2), transparent 55%), linear-gradient(100deg, rgba(255, 170, 90, 0.1), transparent 50%);
   --portrait-filter: sepia(0.14) saturate(1.06) brightness(1.03);
@@ -57,6 +61,7 @@ export const themeCss = `
   --bubble-line: rgba(255, 255, 255, 0.62);
   --bubble-sheen: linear-gradient(135deg, rgba(255, 255, 255, 0.28), rgba(255, 255, 255, 0.06) 45%, rgba(214, 228, 190, 0.12));
   --bubble-shadow: 0 14px 36px rgba(70, 88, 50, 0.2), inset 0 1px 0 rgba(255, 255, 255, 0.75), inset 0 0 0 1px rgba(110, 130, 90, 0.1);
+  --bubble-drop: drop-shadow(0 14px 26px rgba(70, 88, 50, 0.32));
   --shade: linear-gradient(rgba(248, 250, 240, 0.06), transparent 24%, transparent 56%, rgba(240, 244, 228, 0.34));
   --light: linear-gradient(100deg, rgba(255, 240, 200, 0.16), transparent 55%), radial-gradient(110% 80% at 12% 30%, rgba(255, 252, 236, 0.12), transparent 55%);
   --portrait-filter: brightness(1.05) saturate(0.98) contrast(0.99);

@@ -4,13 +4,21 @@
 // 定时同步用本地定时器。空间里这些由平台提供，接口形状一致。
 
 import { drizzle } from "drizzle-orm/sqlite-proxy";
-import { existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { createServer } from "node:http";
-import { extname } from "node:path";
+import { extname, resolve, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Actions } from "../server/src/actions";
+import { privilegedHandlers } from "../server/src/privileged";
 import * as schema from "../server/src/schema";
 import { spawnTask } from "./agent";
 import { llmConfigured } from "./llm";
@@ -122,7 +130,41 @@ const ctx: Ctx = {
       return Promise.resolve({ ok: true });
     },
   },
+  // 语音缓存的二进制存储：文件落在 data/blobs/<key>，页面经
+  // /blobs/<key> 取。key 只许相对路径，不许跳出 blobs 目录。
+  blobs: {
+    async put(key, bytes) {
+      const target = blobPath(key);
+      mkdirSync(dirname(target), { recursive: true });
+      writeFileSync(target, bytes);
+    },
+    async getUrl(key) {
+      return `/blobs/${key}`;
+    },
+    async delete(key) {
+      rmSync(blobPath(key), { force: true });
+    },
+  },
+  // 特权处理：独立版直接调空间代码的 handler（本机语音合成
+  // 命令）。部署环境没有这个命令时 handler 抛错，动作层把那
+  // 一句语音当作没有——按钮音效与文字照常。
+  async executePrivileged(descriptor, args) {
+    const handler = (
+      privilegedHandlers as Record<string, (a: unknown) => Promise<unknown>>
+    )[descriptor.name];
+    if (!handler) throw new Error(`未知特权处理 ${descriptor.name}`);
+    return handler(descriptor.request.parse(args)) as never;
+  },
 };
+
+const blobsDir = join(dataDir, "blobs");
+function blobPath(key: string): string {
+  const target = resolve(blobsDir, key);
+  if (target !== blobsDir && !target.startsWith(blobsDir + sep)) {
+    throw new Error(`非法 blob key ${key}`);
+  }
+  return target;
+}
 
 // 背景文件：配了 BACKGROUND_FILE 就整份送入（启动时与每轮定时
 // 同步前），与空间版 syncBackgroundFile 同一入口。读不到不送，
@@ -149,6 +191,7 @@ const MIME: Record<string, string> = {
   ".jpg": "image/jpeg",
   ".svg": "image/svg+xml",
   ".json": "application/json",
+  ".mp3": "audio/mpeg",
 };
 
 const server = createServer(async (req, res) => {
@@ -176,6 +219,23 @@ const server = createServer(async (req, res) => {
     return;
   }
   if (url.pathname === "/healthz") return sendJson(200, { ok: true });
+  if (url.pathname.startsWith("/blobs/") && req.method === "GET") {
+    try {
+      const target = blobPath(decodeURIComponent(url.pathname.slice(7)));
+      if (!existsSync(target)) {
+        res.writeHead(404, { "content-type": "text/plain; charset=utf-8" });
+        return res.end("not found");
+      }
+      res.writeHead(200, {
+        "content-type": MIME[extname(target)] ?? "application/octet-stream",
+        "cache-control": "private, max-age=31536000, immutable",
+      });
+      return res.end(readFileSync(target));
+    } catch {
+      res.writeHead(400, { "content-type": "text/plain; charset=utf-8" });
+      return res.end("bad blob key");
+    }
+  }
   const rel = url.pathname === "/" ? "index.html" : url.pathname.slice(1);
   const filePath = join(clientDir, rel);
   const target = existsSync(filePath) ? filePath : join(clientDir, "index.html");

@@ -8,6 +8,29 @@ import { z } from "zod";
 
 export { z };
 
+/** 特权处理描述符：动作经 ctx.executePrivileged 调用本机能力。 */
+export interface PrivilegedDescriptor<Req = any, Res = any> {
+  name: string;
+  request: z.ZodType<Req>;
+  response: z.ZodType<Res>;
+  timeoutMs?: number;
+}
+
+export function definePrivilegedContracts<
+  T extends Record<string, Omit<PrivilegedDescriptor, "name">>,
+>(defs: T): { [K in keyof T]: PrivilegedDescriptor } {
+  const out: Record<string, PrivilegedDescriptor> = {};
+  for (const [name, def] of Object.entries(defs)) out[name] = { ...def, name };
+  return out as { [K in keyof T]: PrivilegedDescriptor };
+}
+
+export function definePrivilegedHandlers<T extends Record<string, PrivilegedDescriptor>>(
+  _contracts: T,
+  handlers: { [K in keyof T]: (args: any) => Promise<any> },
+): { [K in keyof T]: (args: any) => Promise<any> } {
+  return handlers;
+}
+
 export interface Ctx {
   // drizzle 数据库句柄（独立版 node:sqlite，经 sqlite-proxy 驱动）。
   // 泛型参数是 schema 模块，与空间版同一调用形状：
@@ -21,6 +44,24 @@ export interface Ctx {
       opts: { expectsAction: string; allowParallel?: boolean },
     ): Promise<{ ok: boolean }>;
   };
+  // 二进制存储（逐句语音缓存）：独立版存 data/blobs/ 下，
+  // getUrl 给本站 /blobs/ 路径，由 standalone/server.ts 伺服。
+  blobs: {
+    put(
+      key: string,
+      bytes: Uint8Array,
+      opts?: { contentType?: string },
+    ): Promise<void>;
+    getUrl(key: string): Promise<string>;
+    delete(key: string): Promise<void>;
+  };
+  // 特权处理派发：独立版直接调 server/src/privileged.ts 的
+  // handler（本机能力，如语音合成命令；环境没有就抛错，动作层
+  // 把那一句语音当作没有，文字不受影响）。
+  executePrivileged<Req, Res>(
+    descriptor: PrivilegedDescriptor<Req, Res>,
+    args: Req,
+  ): Promise<Res>;
 }
 
 export interface ActionDef<Req, Res> {
@@ -28,6 +69,7 @@ export interface ActionDef<Req, Res> {
   request: z.ZodType<Req>;
   response: z.ZodType<Res>;
   handler: (ctx: Ctx, args: Req) => Promise<Res>;
+  privileged?: PrivilegedDescriptor[];
 }
 
 export type ActionsModule = Record<string, ActionDef<any, any>>;

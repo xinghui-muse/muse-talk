@@ -59,17 +59,20 @@ function Reply({
         {bubblesOf(turn).map((bubble) => (
           <p key={bubble.seq}>{bubble.segments.map((seg) => seg.text).join("")}</p>
         ))}
-        {/* 重播先关掉历史面板再播放，看角色本人演（与 worldsim
-            聊聊的交谈记录一致）；播放中再打开面板，按钮是停止。 */}
+        {/* 重播先同步清掉舞台全文转等待小点、再关历史面板，看
+            角色本人演（与 worldsim 聊聊的交谈记录一致），关面板
+            那一帧不会先闪完整文字；播放中再打开面板，按钮是
+            停止。连续对话进行中（她在说/生成/还有没被接住的话）
+            重播禁用，不打断对话。 */}
         <button
           className="button small"
-          disabled={busy}
+          disabled={busy && !speaking}
           onClick={() => {
             if (speaking) {
               talk.stop();
             } else {
-              onReplay();
               talk.replay(turn.id);
+              onReplay();
             }
           }}
         >
@@ -84,19 +87,75 @@ function Reply({
 export function LogPanel({ state, onClose }: { state: TalkState; onClose: () => void }) {
   const end = useRef<HTMLDivElement | null>(null);
   const last = state.turns.at(-1);
+  // 删除某条用户文字：先在原地确认，确认后她对应的回应、源自
+  // 这一轮的记忆与引用一并删掉（talk.deleteTurn）。
+  const [confirmingId, setConfirmingId] = useState<number | null>(null);
+  const [deletingId, setDeletingId] = useState<number | null>(null);
+  const [deleteFailedId, setDeleteFailedId] = useState<number | null>(null);
   useEffect(() => {
     end.current?.scrollIntoView({ block: "end" });
   }, [last?.id, last?.repliedAt]);
+  async function confirmDelete(turnId: number) {
+    setDeletingId(turnId);
+    setDeleteFailedId(null);
+    const ok = await talk.deleteTurn(turnId);
+    setDeletingId(null);
+    if (ok) setConfirmingId(null);
+    else setDeleteFailedId(turnId);
+  }
   return (
     <Panel title={pack.copy.panelLabels.log} onClose={onClose}>
       {state.loaded && state.turns.length === 0 && <p className="hint">{pack.copy.logEmpty}</p>}
       {state.turns.map((turn) => (
         <article key={turn.id}>
-          {turn.userText.trim() && <p className="said">{turn.userText}</p>}
+          {turn.userText.trim() && (
+            <div className="said-row">
+              <p className="said">{turn.userText}</p>
+              {confirmingId !== turn.id && (
+                <button
+                  className="button small delete-turn"
+                  aria-label="删除这条"
+                  onClick={() => {
+                    setConfirmingId(turn.id);
+                    setDeleteFailedId(null);
+                  }}
+                >
+                  删除
+                </button>
+              )}
+            </div>
+          )}
+          {confirmingId === turn.id && (
+            <div className="delete-confirm" role="alertdialog" aria-label="确认删除这条">
+              <span>
+                {deleteFailedId === turn.id
+                  ? "没删掉，再试一次？"
+                  : `删掉这条？${state.characterName}的回应和相关记忆也会一起删。`}
+              </span>
+              <button
+                className="button small danger"
+                disabled={deletingId === turn.id}
+                onClick={() => void confirmDelete(turn.id)}
+              >
+                {deletingId === turn.id ? "删除中…" : "确认删除"}
+              </button>
+              <button
+                className="button small"
+                disabled={deletingId === turn.id}
+                onClick={() => setConfirmingId(null)}
+              >
+                取消
+              </button>
+            </div>
+          )}
           <Reply
             turn={turn}
             speaking={state.speakingTurn === turn.id}
-            busy={state.waitingFor === "reply"}
+            busy={
+              state.waitingFor !== null ||
+              state.mood === "speaking" ||
+              state.userBubbles.some((b) => b.status !== "leaving")
+            }
             onReplay={onClose}
           />
         </article>
@@ -116,6 +175,7 @@ type Shared = {
   backgroundSyncedAt: string | null;
   backgroundSections: string[];
   backgroundChars: number;
+  backgroundHash: string | null;
   backgroundCoreChars: number;
   backgroundIndexChars: number;
 };
@@ -165,7 +225,8 @@ export function MemoryPanel({ onClose }: { onClose: () => void }) {
   async function refreshShared() {
     setNote(null);
     try {
-      const result = await api.refreshSharedMemory({});
+      // 手动触发越过新鲜度门；正在同步时服务端不叠派，按钮也已禁用。
+      const result = await api.refreshSharedMemory({ force: true });
       setShared(result);
       if (!result.dispatched && !result.syncing) setNote("这次没能更新，再试一次。");
     } catch {
@@ -543,6 +604,73 @@ function ClearHistory() {
   );
 }
 
+/** 最近一轮语音耗时分解：页面每条气泡打点汇总后存回服务端，
+ *  这里读最新一份，慢在哪一步（回复生成/合成/预加载/出声）
+ *  一眼可见。默认折叠不占设置版面，展开时才读。 */
+function VoiceTiming() {
+  const [open, setOpen] = useState(false);
+  const [lines, setLines] = useState<string[] | null>(null);
+  useEffect(() => {
+    if (!open) return;
+    let live = true;
+    void api
+      .getVoiceTimings({})
+      .then(({ reports }) => {
+        if (!live) return;
+        const latest = reports[0];
+        if (!latest) {
+          setLines([]);
+          return;
+        }
+        try {
+          const parsed = JSON.parse(latest) as { summary?: unknown; at?: unknown };
+          const summary = Array.isArray(parsed.summary)
+            ? parsed.summary.filter((l): l is string => typeof l === "string")
+            : [];
+          const at =
+            typeof parsed.at === "string"
+              ? new Date(parsed.at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+              : "";
+          setLines(at ? [`${at} 那一轮`, ...summary] : summary);
+        } catch {
+          setLines([]);
+        }
+      })
+      .catch(() => {
+        if (live) setLines([]);
+      });
+    return () => {
+      live = false;
+    };
+  }, [open]);
+  return (
+    <div className="setting">
+      <div className="setting-head">
+        <h3>语音耗时</h3>
+        <button
+          className="button small"
+          aria-expanded={open}
+          aria-label={`语音耗时${open ? "收起" : "展开"}`}
+          onClick={() => setOpen((v) => !v)}
+        >
+          {open ? "收起" : "展开"}
+        </button>
+      </div>
+      {!open ? null : lines === null ? (
+        <p>正在读最近一轮的打点…</p>
+      ) : lines.length === 0 ? (
+        <p>还没有记录。聊一句，等她说完再回来看这一轮慢在哪一步。</p>
+      ) : (
+        <ul className="timing-lines">
+          {lines.map((line, i) => (
+            <li key={i}>{line}</li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
 export function SettingsPanel({
   scene,
   onScene,
@@ -553,9 +681,23 @@ export function SettingsPanel({
   onClose: () => void;
 }) {
   const [archiveOpen, setArchiveOpen] = useState(false);
+  const { soundEnabled } = useTalk();
   return (
     <>
       <Panel title={pack.copy.panelLabels.settings} onClose={onClose}>
+        <div className="setting">
+          <h3>{pack.copy.soundLabel}</h3>
+          <p>{pack.copy.soundDesc}</p>
+          <div className="segments" role="group" aria-label={pack.copy.soundLabel} style={{ gridTemplateColumns: "repeat(2, 1fr)" }}>
+            <button aria-pressed={soundEnabled} data-blip="none" onClick={() => talk.setSoundEnabled(true)}>
+              {pack.copy.soundOn}
+            </button>
+            <button aria-pressed={!soundEnabled} data-blip="none" onClick={() => talk.setSoundEnabled(false)}>
+              {pack.copy.soundOff}
+            </button>
+          </div>
+        </div>
+        <VoiceTiming />
         <div className="setting">
           <h3>角色档案</h3>
           <p>{pack.copy.settingsArchiveDesc}</p>

@@ -1,19 +1,112 @@
-// 角色正在说的话。呈现继承 worldsim 聊聊：气泡槽高固定、底边
-// 贴输入框，气泡底边锚定向上长高，顶边最高也停在下巴下方
-// （留一截脖子和胸口）；句子逐句追加、整段都留在泡里，播完
+// 角色正在说的话。呈现继承 worldsim 聊聊，展开方向是本空间
+// 自己的：气泡槽高固定（从前向上长时的最大高度）、槽底贴
+// 输入框，她的气泡顶边钉在槽顶——就是从前最大显示时的
+// 顶边，停在下巴下方留一截脖子和胸口——从上向下展开，
+// 刚开口尾巴也贴近她；句子逐句追加、整段都留在泡里，播完
 // 能看全；只有极长回复才在气泡内滚动，最新一句自动滚到可见
-// 处。等角色回复时先不显示角色的气泡：你刚说的话以点缀色气泡
-// 独立显示在槽里右侧，回复一开始角色的气泡再衔接进来，两者
-// 不重叠。
+// 处。
+//
+// 连续对话时用户的话在她的气泡下方、输入框上方靠右小一号的
+// 一个气泡里逐行累积，上下分开不挡脸；她带标记短应答时行不
+// 移除，正式回复播完才移除它接住的那几行，没被接住的留着，
+// 整泡都接住了才整泡淡出。
+// 两个气泡的尖尾巴都和泡体是同一条轮廓线一体成型（她的朝上
+// 指向她、用户的朝下指向输入框）：轮廓按气泡实际尺寸现算
+// （见下面两个 path 函数），材质、边线、阴影都跟着轮廓走，
+// 没有贴上去的三角、没有接缝。
 //
 // 长高和泡内滚动由同一个动画驱动（同一时长、同一缓动、同一帧
 // 里一起推进）：文字刚超过气泡最大高度、开始泡内滚动的那一刻，
 // 气泡一边长到封顶、文字一边逐行平滑上移，两边同步，不跳变。
 // 若分开动画（高度动画 + scrollTo smooth），高度变化会让可见
 // 区域跟着变、滚动位置被浏览器钳制回跳，看上去就是抖动。
-import { useEffect, useLayoutEffect, useRef } from "react";
-import type { Mood, WaitingFor } from "../core/talk";
+//
+// 聊天完成、气泡全亮停留 5 秒后，再用 2 秒渐隐（表情先在
+// 2.5 秒停留后转平静，气泡多留一会儿让人读完，2026-12-28
+// 定），画面只剩角色本人；点一下舞台气泡就回来重读
+// （这次停留更久再淡），鼠标停在气泡上、手指摸着它滚动时
+// 不渐隐。渐隐只是视觉上的退场，文字仍留在 DOM 里（读屏
+// 照常），历史面板里也能重播。
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import type { Mood, UserBubble, WaitingFor } from "../core/talk";
 import { pack } from "../pack";
+
+// 说完（语音也播完）后气泡全亮停留这么久，再开始渐隐
+// （渐隐时长在样式里，2 秒）；点回来或摸过之后是重读，
+// 停留更久再渐隐。
+const FADE_HOLD = 5_000;
+const FADE_HOLD_REREAD = 10_000;
+
+// 尖尾巴探出泡体的高度。她的玻璃层向上多占这一截、用户的
+// 气泡向下多留这一截，轮廓线把泡体和尾巴画成一个形状。
+const HER_TAIL = 11;
+const USER_TAIL = 10;
+
+/** 她的气泡轮廓：圆角矩形顶边长出一个尖，尖朝上、尖端对着
+ *  她的脸（tipX 由调用方按脸心锚点在画面里的位置换算到
+ *  气泡坐标，见下面轮廓 effect）。两侧是凹曲线、与顶边相切
+ *  地接出来，尖端带一点圆——尾巴是从泡体里长出来的，不是
+ *  贴上去的三角。坐标系是玻璃层的盒子（宽 w、高
+ *  bodyH + HER_TAIL，泡体顶边在 y = HER_TAIL）。 */
+function herBubblePath(w: number, bodyH: number, tipX: number): string {
+  const top = HER_TAIL;
+  const h = bodyH + HER_TAIL;
+  const r = 18;
+  const baseL = tipX - 10;
+  const baseR = tipX + 18;
+  const tipY = 1.2;
+  return [
+    `M ${r} ${top}`,
+    `L ${baseL} ${top}`,
+    `C ${baseL + 5} ${top - 1}, ${tipX - 4} ${top - 6}, ${tipX - 1.6} ${tipY + 2.2}`,
+    `Q ${tipX} ${tipY} ${tipX + 2.2} ${tipY + 2.6}`,
+    `C ${tipX + 6} ${top - 5}, ${baseR - 6} ${top - 1.5}, ${baseR} ${top}`,
+    `L ${w - r} ${top}`,
+    `Q ${w} ${top} ${w} ${top + r}`,
+    `L ${w} ${h - r}`,
+    `Q ${w} ${h} ${w - r} ${h}`,
+    `L ${r} ${h}`,
+    `Q 0 ${h} 0 ${h - r}`,
+    `L 0 ${top + r}`,
+    `Q 0 ${top} ${r} ${top}`,
+    "Z",
+  ].join(" ");
+}
+
+/** 用户气泡轮廓：圆角矩形底边靠右长出一个尖，尖朝下指向输入
+ *  框。坐标系是气泡盒子（高含尾巴那一截，泡体底边在
+ *  y = h - USER_TAIL）。窄气泡（就几个字）时尖的根部收窄，
+ *  不和左下圆角打架。 */
+function userBubblePath(w: number, h: number): string {
+  const bottom = h - USER_TAIL;
+  const r = 16;
+  const baseR = w - 18;
+  const baseL = Math.max(20, w - 48);
+  const tipX = baseL + (baseR - baseL) * 0.74;
+  const tipY = h - 1.2;
+  return [
+    `M ${r} 0`,
+    `L ${w - r} 0`,
+    `Q ${w} 0 ${w} ${r}`,
+    `L ${w} ${bottom - 14}`,
+    `Q ${w} ${bottom} ${w - 14} ${bottom}`,
+    `L ${baseR} ${bottom}`,
+    `C ${baseR - 3} ${bottom + 2}, ${tipX + 5} ${bottom + 6}, ${tipX + 1.8} ${tipY - 2.4}`,
+    `Q ${tipX} ${tipY} ${tipX - 2} ${tipY - 2.2}`,
+    `C ${tipX - 6} ${bottom + 5}, ${baseL + 8} ${bottom + 1.5}, ${baseL} ${bottom}`,
+    `L ${r} ${bottom}`,
+    `Q 0 ${bottom} 0 ${bottom - r}`,
+    `L 0 ${r}`,
+    `Q 0 0 ${r} 0`,
+    "Z",
+  ].join(" ");
+}
+
+/** 气泡渐隐的阶段（皮肤按对话状态算好传入）：active 说话/等待/
+ *  语音还没播完，全亮；holding 说完停留（气泡停满 5 秒的
+ *  计时从这里起算）；resting 表情转平静（气泡还停着）；
+ *  calm 已平静（可点回重读）。 */
+export type BubblePhase = "active" | "holding" | "resting" | "calm";
 
 export function Stage({
   mood,
@@ -21,19 +114,27 @@ export function Stage({
   name,
   loaded,
   waitingFor,
-  pendingText,
+  userBubbles,
   notice,
+  phase,
 }: {
   mood: Mood;
   lines: string[];
   name: string;
   loaded: boolean;
   waitingFor: WaitingFor;
-  pendingText: string | null;
+  /** 用户连说的话，逐条叠在她的气泡下方。 */
+  userBubbles: UserBubble[];
   notice: string | null;
+  /** 气泡渐隐的阶段（见 BubblePhase）；停留计时在本文件里。 */
+  phase: BubblePhase;
 }) {
   const textRef = useRef<HTMLParagraphElement>(null);
+  const userLinesRef = useRef<HTMLDivElement>(null);
+  const userSaidRef = useRef<HTMLDivElement>(null);
   const bubbleRef = useRef<HTMLDivElement>(null);
+  const glassRef = useRef<HTMLDivElement>(null);
+  const outlineRef = useRef<SVGPathElement>(null);
   const frameRef = useRef<number | null>(null);
   // 上一次呈现的句子内容：只有句子真的变了（新一句追加、重播、
   // 全文直达）才自动滚到底；心情切换（说完停下）不打扰用户
@@ -47,19 +148,119 @@ export function Stage({
     [],
   );
 
-  const showPending = waitingFor === "reply" && pendingText !== null;
-  // 还没开口才只显示小点；已经说了（补条在途）就把上一条留
-  // 在气泡里、句末加小点，开场和回复同一套，不整块换掉。
-  const showDots = !showPending && lines.length === 0 && (!loaded || waitingFor === "opening");
-  // 补条在途：上一条留在气泡里，句末小点表示她还在想、接着说。
-  const showMoreDots = !showPending && waitingFor !== null && lines.length > 0;
+  // 还没开口才只显示小点：等开场、等回复、或回复/重播已到但
+  // 第一句语音还没开始出声（字幕等出声才出现）时都是小点；
+  // 已经说了（补条/下一批在途）就把上一条留在气泡里、句末加
+  // 小点，不整块换掉。正在朗读时不加小点，她还没说完这一条。
+  const showDots = lines.length === 0 && (!loaded || waitingFor !== null);
+  // 下一条在途：上一条留在气泡里，句末小点表示她还在想、接着说。
+  const showMoreDots = waitingFor !== null && lines.length > 0 && mood !== "speaking";
   const showBubble = showDots || lines.length > 0;
+
+  // 气泡自己的停留计时：说完进 holding 的那一刻起算，全亮
+  // 停 FADE_HOLD（5 秒）再渐隐（2 秒，时长在样式里）；表情
+  // 在 2.5 秒停留后先转平静，气泡多留一会儿。fadeDeadline
+  // 记这次该开始渐隐的时刻，阶段 holding→resting→calm
+  // 之间流转只按它重算剩余，不重新起算。held 是鼠标停在
+  // 气泡上或手指正摸着它（滚动重读），这时不淡、期限作废，
+  // 松开后按重读时长重新起算；点回来重读同样按重读时长。
+  // awake 记点回来的次数，用来重起停留计时。说话、等待、
+  // 新一轮开始时立刻恢复全亮，停留时长也回到默认。
+  const [faded, setFaded] = useState(false);
+  const [held, setHeld] = useState(false);
+  const [restWake, setRestWake] = useState(false);
+  const [holdMs, setHoldMs] = useState(FADE_HOLD);
+  const [awake, setAwake] = useState(0);
+  const fadeDeadlineRef = useRef<number | null>(null);
+  useEffect(() => {
+    if (phase === "active") {
+      fadeDeadlineRef.current = null;
+      setFaded(false);
+      setRestWake(false);
+      setHoldMs(FADE_HOLD);
+      return;
+    }
+    if (phase === "holding" && restWake) {
+      // 新一轮停留期：上次点回的豁免到此为止（期限已在
+      // active 时作废，下面按默认停留重新起算）。
+      setRestWake(false);
+    }
+    if (lines.length === 0 || held || faded) return;
+    // 第一次进停留（或摸过松开、点回来之后期限作废）时按
+    // 当前停留时长定下期限；之后阶段流转、句子变化都只
+    // 按同一期限算剩余。
+    fadeDeadlineRef.current ??= Date.now() + holdMs;
+    const timer = setTimeout(
+      () => setFaded(true),
+      Math.max(0, fadeDeadlineRef.current - Date.now()),
+    );
+    return () => clearTimeout(timer);
+  }, [phase, lines, held, restWake, holdMs, awake, faded]);
+  // 派生出真正生效的渐隐：期限到了才带上渐隐类；新一轮刚
+  // 开始、状态还没来得及重置的那一帧也不带着旧的渐隐上场。
+  const bubbleFaded = lines.length > 0 && phase !== "active" && faded;
+
+  // 用户的话一行一行累积在一个气泡里，行数多到超过气泡封顶
+  // 就在泡内滚动，新一句永远贴着输入框可见；移除的行不触发
+  // 滚动。
+  const lastUserBubbleId = userBubbles.filter((b) => b.status !== "leaving").at(-1)?.id;
+  useLayoutEffect(() => {
+    const linesEl = userLinesRef.current;
+    if (linesEl) linesEl.scrollTop = linesEl.scrollHeight;
+  }, [lastUserBubbleId]);
+
+  // 尾巴和泡体一体：轮廓按气泡实际尺寸现算，直接写 DOM
+  // （玻璃层的 clip-path 和描边 path 用同一条轮廓），不走
+  // React 状态——气泡长高动画、用户行移除收起时 ResizeObserver
+  // 逐帧跟上，轮廓始终贴合，不重渲染整棵树。
+  useLayoutEffect(() => {
+    const bubble = bubbleRef.current;
+    const glass = glassRef.current;
+    const outline = outlineRef.current;
+    if (!bubble || !glass || !outline) return;
+    const update = () => {
+      // 尾巴尖对着她的脸：脸心锚在画面宽 anchorX 处
+      // （角色包 framing，ChatPerson 按它定位），换算到
+      // 气泡自己的坐标；钳在顶边圆角以内，窄气泡也不
+      // 和圆角打架。
+      const w = bubble.offsetWidth;
+      const faceX = (pack.framing.anchorX ?? 0.52) * window.innerWidth;
+      const tipX = Math.min(w - 40, Math.max(40, faceX - bubble.getBoundingClientRect().left));
+      const d = herBubblePath(w, bubble.offsetHeight, tipX);
+      glass.style.clipPath = `path("${d}")`;
+      outline.setAttribute("d", d);
+    };
+    update();
+    const observer = new ResizeObserver(update);
+    observer.observe(bubble);
+    // 宽屏上气泡宽度封顶不变、脸心却随窗口宽走，窗口
+    // 尺寸变化也要重算尖的位置。
+    window.addEventListener("resize", update);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("resize", update);
+    };
+  }, [showBubble]);
+
+  const hasUserBubbles = userBubbles.length > 0;
+  useLayoutEffect(() => {
+    const said = userSaidRef.current;
+    if (!said) return;
+    const update = () => {
+      said.style.clipPath = `path("${userBubblePath(said.offsetWidth, said.offsetHeight)}")`;
+    };
+    update();
+    const observer = new ResizeObserver(update);
+    observer.observe(said);
+    return () => observer.disconnect();
+  }, [hasUserBubbles]);
 
   // 内容变了（新一句、等角色开口、开始说话）：在绘制前量好起点和
   // 终点，再用一个 rAF 循环同时推进气泡高度和泡内滚动。气泡
-  // 底边锚定，高度变化只动顶边——向上长高，已呈现的文字底边
-  // 位置不动。起点是上一刻真实的视觉状态（含动画中途的高度和
-  // 滚动位置），所以中途被新一句打断也不会跳。
+  // 顶边钉在槽顶，高度变化只动底边——向下展开，已呈现的文字
+  // 位置不动，新句在下方露出来。起点是上一刻真实的视觉状态
+  // （含动画中途的高度和滚动位置），所以中途被新一句打断也
+  // 不会跳。
   useLayoutEffect(() => {
     const bubble = bubbleRef.current;
     if (!bubble) return;
@@ -116,21 +317,47 @@ export function Stage({
     frameRef.current = requestAnimationFrame(step);
   }, [lines, mood, loaded, showBubble]);
 
+  const allUserLeaving = userBubbles.length > 0 && userBubbles.every((b) => b.status === "leaving");
+
   return (
-    <main className="stage">
+    <main
+      className="stage"
+      // 气泡渐隐后点一下舞台就回来重读，这次停留更久再淡。
+      onPointerDown={() => {
+        if (!bubbleFaded) return;
+        setFaded(false);
+        setRestWake(true);
+        setHoldMs(FADE_HOLD_REREAD);
+        fadeDeadlineRef.current = Date.now() + FADE_HOLD_REREAD;
+        setAwake((n) => n + 1);
+      }}
+    >
       <span className="sr-only" role="img" aria-label={name} />
       <div className="speech">
-        {notice && !showPending && (
-          <p className="note" role="status">
-            {notice}
-          </p>
-        )}
-        {showPending ? (
-          <div key="pending" className="pending" role="status">
-            <p className="said">{pendingText}</p>
-          </div>
-        ) : showBubble ? (
-          <div key="reply" className="bubble" ref={bubbleRef} aria-live="polite">
+        {showBubble ? (
+          <div
+            key="reply"
+            className={`bubble${bubbleFaded ? " faded" : ""}`}
+            ref={bubbleRef}
+            aria-live="polite"
+            // 鼠标停在气泡上、手指摸着它滚动时不渐隐，松开后
+            // 按重读的时长再停留一会儿。
+            onPointerEnter={() => {
+              setHeld(true);
+              setHoldMs(FADE_HOLD_REREAD);
+              // 摸着读时期限作废，松开后按重读时长重新起算。
+              fadeDeadlineRef.current = null;
+            }}
+            onPointerLeave={() => setHeld(false)}
+            onPointerCancel={() => setHeld(false)}
+          >
+            {/* 玻璃层和描边共用同一条轮廓（泡体+尖尾巴一体，
+                轮廓在上面的 effect 里按实际尺寸写入）：材质、
+                边线、阴影都跟着轮廓走，没有接缝。 */}
+            <div className="bubble-glass" ref={glassRef} aria-hidden="true" />
+            <svg className="bubble-outline" aria-hidden="true">
+              <path ref={outlineRef} />
+            </svg>
             {showDots ? (
               <span className="dots" role="img" aria-label={pack.copy.thinking}>
                 <i />
@@ -162,6 +389,39 @@ export function Stage({
             )}
           </div>
         ) : null}
+        {/* 通知条排在她气泡下方、两个气泡之间的空隙里，
+            出现消失都不顶动她钉死的顶边。 */}
+        {notice && (
+          <p className="note" role="status">
+            {notice}
+          </p>
+        )}
+        {userBubbles.length > 0 && (
+          <div className="user-stack" aria-label="你刚说的话">
+            {/* 一个气泡、多行累积、一个尖：她正式回复接住的那
+                几行从泡里收起移除，短应答不移除、没被接住的
+                留着；整泡的行都接住了时整泡一起淡出。 */}
+            <div
+              ref={userSaidRef}
+              className={`said user-said${allUserLeaving ? " leaving" : ""}`}
+            >
+              <div className="user-lines" ref={userLinesRef}>
+                {userBubbles.map((bubble) => (
+                  <div
+                    key={bubble.id}
+                    className={`user-line-wrap${bubble.status === "leaving" && !allUserLeaving ? " leaving" : ""}`}
+                  >
+                    <div className="user-line-inner">
+                      <span className={`user-line${bubble.status === "queued" ? " queued" : ""}`}>
+                        {bubble.text}
+                      </span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+        )}
       </div>
     </main>
   );

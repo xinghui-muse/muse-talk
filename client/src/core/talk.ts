@@ -1,5 +1,33 @@
 // 对话核心，皮肤层看到的样子：一个 store，负责发送用户的话、等角色的
-// 回复，再把回复逐句呈现，表情跟着每一句的心情切换。纯文字，没有语音。
+// 回复，再把回复逐句呈现，表情跟着每一句的心情切换。声音开着时，
+// 每条气泡的句子同时入队并行合成（core/sound），文字节奏跟语音
+// 走：每一句都等语音真正开始出声字幕才出现，语音也不抢跑——
+// 上一句字幕的最短停留走完才放行下一句出声，当前句还没播完就
+// 停在当前句，播完才进下一句，音画对齐；声音关闭时不等待，
+// 照常按阅读节奏逐句呈现。重新进入不重播上一段：不需要新开场
+// 时最后一号气泡全文直接呈现，停留约 2.5 秒表情转平静、气泡
+// 停满 5 秒再 2 秒渐隐（没播过的语音仍补播，补播完再起算
+// 停留）。说完停留片刻表情转平静（scheduleRest），气泡的
+// 停留与渐隐由皮肤的 Stage 自己计时。
+//
+// 连续对话：她生成或朗读期间输入不锁，用户可以连着说，一句
+// 话也可以拆成多段慢慢发（为长语音切段转写准备，转好一段发
+// 一段）。第一段立刻派给她生成响应；生成期间的新段在客户端
+// 堆积、不发。她的响应开始播放的同时，把原请求文字与积压
+// 文字合并、带上她的响应文字再次派给她，说明前面是还没说完
+// 的半句、这才是用户完整说的话；之后同理，每次响应播放时
+// 合并堆积重发，直到正式回复且无积压。每次派发提示都带两
+// 句：「如果用户的句子不全，可能话还没说完。如果你认为他
+// 还没说完想继续听，可以简短应答并带<我在听>标记。」说完
+// 没有、要不要继续听由她自己判断，不替她做决定。带标记的是
+// 短应答（现生成、带语音、进聊天记录），用户气泡行不移除；
+// 正式回复不带标记，响应播完清掉它接住的那几行，没被接住
+// 的留着。标记不显示在文字里（服务端落存时摘掉）。短应答播
+// 完没有新输入（也没在打字），发「用户停下来了」给她正式
+// 回复。合并重发提示写明已说出口的承接不重复、改口以最新
+// 为准。一轮连说共用一条记录：用户段落累积、短应答与正式
+// 回复接着编号。这一轮的状态存本地，刷新/重进后气泡、积压
+// 和在途的响应都接得上。
 // 名字、代词相关文案与本地存储键取自角色包（client/src/pack.ts）。
 // 逐句呈现与回落平静的节奏与 worldsim-web 聊聊同构，时序常量从
 // 共用移植的 chat/timing 引（边界见 client/src/chat/SYNC.md）。
@@ -7,16 +35,19 @@
 // 皮肤层用 useTalk() 读状态，用 talk 的方法操作。
 import { useSyncExternalStore } from "react";
 import { api } from "../api";
-import { EXPRESSION_FADE, REPLAY_MIN_GAP, REST_AFTER, readingTime } from "../chat/timing";
+import { EXPRESSION_FADE, REST_AFTER, readingTime } from "../chat/timing";
 import { EMOTIONS, type Bubble, type Emotion, type Segment } from "../../../server/src/talk";
 import { pack } from "../pack";
+import { sound } from "./sound";
+import type { VoiceTraceContext } from "./voiceTiming";
 
 export { EMOTIONS };
 export type { Bubble, Emotion, Segment };
 
 export type Turn = {
   id: number;
-  /** turn 是用户说的一轮，opening 是角色先开口的开场（userText 为空）。 */
+  /** turn 是用户说的一轮，opening 是角色先开口的开场（userText 为空）。
+   *  连续对话里一批连说的话是一轮，userText 里一句一行。 */
   kind: string;
   openingId: number | null;
   userText: string;
@@ -30,16 +61,56 @@ export type Turn = {
   error: string | null;
 };
 
-/** 一轮的气泡列表：新记录用 bubbles，旧记录把 segments 当单条。 */
+/**
+ * 一轮的气泡列表：新记录用 bubbles，旧记录把 segments 当单条。
+ * <我在听> 标记服务端落存时已摘掉、只留 listening 标志；这里
+ * 再兜底摘一次，标记永远不显示、不念出来。
+ */
 export function bubblesOf(turn: Pick<Turn, "bubbles" | "segments">): Bubble[] {
-  if (turn.bubbles?.length) return [...turn.bubbles].sort((a, b) => a.seq - b.seq);
-  return turn.segments?.length ? [{ seq: 1, moreComing: false, segments: turn.segments }] : [];
+  const raw = turn.bubbles?.length
+    ? [...turn.bubbles].sort((a, b) => a.seq - b.seq)
+    : turn.segments?.length
+      ? [{ seq: 1, moreComing: false, segments: turn.segments }]
+      : [];
+  return raw.map((bubble) => {
+    let listening = bubble.listening ?? false;
+    const segments = bubble.segments
+      .map((seg) => {
+        if (/<\s*我在听\s*>/.test(seg.text)) listening = true;
+        return { ...seg, text: seg.text.replace(/<\s*我在听\s*>/g, "").trim() };
+      })
+      .filter((seg) => seg.text.length > 0);
+    return { ...bubble, listening, segments: segments.length ? segments : bubble.segments };
+  });
+}
+
+/**
+ * 一条气泡的语音键：播完记进播过名单、重新进入查补播都认它。
+ * 开场在生成时还没有 turn id，用 opening id；记入历史后 turn 的
+ * openingId 指回同一开场，两边对得上。回复直接用 turn id。
+ */
+function voiceKeyOf(turn: Pick<Turn, "id" | "kind" | "openingId">, seq: number): string {
+  return turn.kind === "opening" && turn.openingId !== null
+    ? `opening:${turn.openingId}:${seq}`
+    : `turn:${turn.id}:${seq}`;
 }
 
 export type Mood = "idle" | "waiting" | "speaking";
 
-/** 在等什么：角色先开口的开场，还是角色对一句话的回复。等开场时用户可以先说话。 */
-export type WaitingFor = "opening" | "reply" | null;
+/** 在等什么：角色先开口的开场、角色对一批话的回复，还是历史重播
+ *  的第一句（等语音出声）。等开场/重播时用户可以先说话排队。 */
+export type WaitingFor = "opening" | "reply" | "replay" | null;
+
+/** 用户说出口的一段，在一个气泡里逐行累积：active 已说出口
+ *  （已派给她、或在她生成期间堆积等合并重发），queued 还没
+ *  递到她手里（上次离开时留下的、生成失败等重试的），
+ *  leaving 她正式响应完了、正在从气泡里移除。短应答不移除
+ *  行，没被正式接住的一直留着。 */
+export type UserBubble = {
+  id: number;
+  text: string;
+  status: "queued" | "active" | "leaving";
+};
 
 export type TalkState = {
   loaded: boolean;
@@ -47,89 +118,298 @@ export type TalkState = {
   mood: Mood;
   waitingFor: WaitingFor;
   emotion: Emotion;
-  /** 表情正在回落到平静（停留后平滑渐变，和逐句切换同一节奏）。 */
+  /** 表情正在回落到平静（停留后平滑渐变，和逐句切换同一节奏）；
+   *  气泡还全亮停着，停满 5 秒才渐隐（Stage 自己计时）。 */
   resting: boolean;
-  /** 这一轮已经呈现的句子，逐句追加、整段都留在气泡里；
-   *  播完就是全文，表情在最后一句停留片刻再回落到平静。 */
+  /** 表情回落已走完、已平静；气泡停满 5 秒后 2 秒渐隐
+   *  （Stage 的 faded 保持到点回重读）。末句本就是平静时
+   *  也走同一套停留与回落，气泡渐隐的时刻不因表情而变。 */
+  rested: boolean;
+  /** 正在呈现的这一条气泡已经呈现的句子，逐句追加、整条都留在
+   *  气泡里；播完就是全文，表情在最后一句停留片刻再回落平静。 */
   lines: string[];
   /** 正在呈现回复的那一轮。 */
   speakingTurn: number | null;
+  /** 用户连说的话，逐条叠在画面下部，她响应完哪批哪批淡出。 */
+  userBubbles: UserBubble[];
+  /** 她带标记短应答过、正在听后文（等用户接着说，或输入框
+   *  里有正在打的字）。顶栏状态与输入框占位读它。 */
+  listening: boolean;
   /** 出了什么问题，写给用户看。 */
   notice: string | null;
   /** 档案里的名字（设置里改档案后跟着变）。 */
   characterName: string;
   /** 档案里的开场白，只在开场生成失败、又从没说过话时兜底。 */
   greeting: string;
+  /** 声音开还是关；下次进入默认上次的选择（本地加服务端各记一份）。 */
+  soundEnabled: boolean;
+  /** 语音还在排队或播放（等合成、等首次点按解锁都算），气泡先不渐隐。 */
+  voiceActive: boolean;
 };
 
 const POLL_REPLY = 1_000;
 const REPLY_TIMEOUT = 120_000;
 const MORE_TIMEOUT = 90_000; // 第一条到了之后，补条最久再等这么久；超时就停在已播的气泡，不报错
 const BUBBLE_GAP = 700; // 两条气泡之间的停顿，像她想起来接着说
+const VOICE_START_TIMEOUT = 20_000; // 等一句语音真正开始出声的最久时间；超时先出字幕，不让合成卡住整条回复（还没点按解锁时不计时，见 waitVoiceStart）
 const RESUME_WITHIN = 3 * 60_000; // 打开页面时还没到的回复，若在这么久内发出就继续等
 const REOPEN_AFTER = 30 * 60_000; // 页面被宿主保活时，离开超过这么久回来，重新问服务端要不要新开场
-const LAST_SEEN_KEY = pack.storageKeys.lastSeen; // 上次还在这个空间里的时间，估离开了多久
-const LAST_UNLOAD_KEY = pack.storageKeys.lastUnload; // 上次页面卸载的时刻（下拉刷新/重挂载几秒内会再进来）
+const USER_BUBBLE_LEAVE = 520; // 用户气泡淡出（连高度一起收）的时长，样式里同值
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+/** 用户说出口的一段，在这一轮里排第几行由数组顺序定。 */
+type RoundLine = { id: number; text: string; sentAt: number };
+
+type DispatchKind = "first" | "merge" | "stopped";
+
 /**
- * 这次进入是不是用户主动刷新（下拉刷新 / 重新加载页面），而不是
- * 普通进入。主动刷新时逐句重播角色最后一轮完整内容，不受极短间隔
- * 不重播的规则限制；普通进入仍按离开时长判定。
- *
- * 两种信号任一命中即算刷新：
- * 1) Navigation Timing 的类型是 reload（浏览器下拉刷新、手动刷新）；
- * 2) 上次页面卸载就在 20 秒内——宿主下拉刷新若是重挂载页面，
- *    导航类型只是 navigate，且 visibilityState 在部分 webview 里
- *    不可靠，只能靠「刚卸载又立刻进来」判断。代价是普通离开后
- *    20 秒内回来也会完整重播；20 秒外仍按极短间隔规则不重播。
+ * 一次派发：把这一轮到目前为止的全部段落派给她生成一次响应。
+ * 生成期间新段堆积不发；响应开始播放时若有积压，合并重发
+ * 下一次（生成与播放重叠，同一时间只有一个生成在跑）。
  */
-function isRefreshEntry(): boolean {
-  let justUnloaded = false;
+type Attempt = {
+  id: number;
+  round: Round;
+  kind: DispatchKind;
+  /** 这次派发包含到第几行（lines 的下标计数）；之后的行是积压。 */
+  includedCount: number;
+  /** 这次响应气泡在这一轮记录里的起始编号。 */
+  seqStart: number;
+  sentAt: number;
+  /** 文字全到了（或补条超时收尾）：可以派下一次生成。 */
+  generationDone: boolean;
+  /** 响应已经开始播放（第一句字幕出现）。 */
+  playbackStarted: boolean;
+  /** 响应整条播完（生成完且气泡都播完）。 */
+  playbackDone: boolean;
+  /** 已入播放队列的气泡 seq 与已播完/跳过的气泡数。 */
+  enqueuedSeqs: Set<number>;
+  jobsTotal: number;
+  jobsDone: number;
+  /** 带 <我在听> 标记的短应答为 true，正式回复为 false；响应还没到为 null。 */
+  listening: boolean | null;
+  /** 响应全文（标记已摘），合并重发时带给她。 */
+  responseText: string;
+  /** 响应已记进 round.responses，不重复记。 */
+  responseRecorded: boolean;
+  /** 用户停了朗读/删了这一轮：后面到的只记历史、不再呈现、不再派发。 */
+  playbackStopped: boolean;
+  failed: boolean;
+};
+
+/**
+ * 一轮连说：用户段落累积在一行行里，她多次响应（短应答、
+ * 正式回复）都记在同一条记录上，直到正式回复且无积压才结束。
+ */
+type Round = {
+  id: number;
+  /** 服务端记录 id；第一次派发回来才有。 */
+  turnId: number | null;
+  /** 这一轮全部段落（包括已清行的，合并重发要带完整原文）。 */
+  lines: RoundLine[];
+  /** 已被正式回复接住并清掉的行数；气泡里只剩后面的行。 */
+  clearedCount: number;
+  /** 最近一次派发包含到第几行；之后的行是还没派的积压。 */
+  dispatchedCount: number;
+  /** 她这一轮已经说出口的响应，合并重发时带上。 */
+  responses: string[];
+  /** 下一次响应气泡的起始编号。 */
+  nextSeq: number;
+  /** 最近一次派发；还没有派过为 null。 */
+  attempt: Attempt | null;
+  /** 正在生成的那次派发（生成串行）；没有为 null。 */
+  generating: Attempt | null;
+  /** 短应答播完、输入框里有正在打的字：等字发出来合并、或删空了发「用户停下来了」。 */
+  pendingStopped: boolean;
+  /** 已发过几次「用户停下来了」她还带标记应答；第二次起请她正式回复，防死循环。 */
+  stoppedAttempts: number;
+  /** 生成失败暂停派发：行留着，用户下一段说出口时合并重试。 */
+  blocked: boolean;
+  /** 用户停了朗读或删了这一轮：不再派发、不再呈现。 */
+  stopped: boolean;
+};
+
+/** 播放队列里的一条气泡（回复、开场、重播同队，先来先读）。 */
+type PlayJob = {
+  id: number;
+  kind: "reply" | "opening" | "replay";
+  /** 同一轮的标识，停读时整轮跳过。 */
+  group: string;
+  segments: Segment[];
+  turnId: number | null;
+  voiceKey: string;
+  trace?: VoiceTraceContext;
+  /** 回复气泡属于哪次派发：播放开始/播完的时机驱动合并重发与清行。 */
+  attempt?: Attempt;
+  /** 同一次响应的第二条起，读之前停顿一下。 */
+  gapBefore: boolean;
+  cancelled: boolean;
+};
+
+const OUTBOX_KEY = pack.storageKeys.outbox;
+
+/**
+ * 这一轮连说的本地存档：段落、已清行数、她已说出口的响应、
+ * 在途派发的进度。刷新/重进后按它恢复气泡行与积压，再和
+ * 服务端记录对账（响应可能在离开期间已经到了）。旧版本存的
+ * 是排队消息字符串数组，读出来当还没派过的段落。
+ */
+type PersistedRound = {
+  version: 2;
+  turnId: number | null;
+  texts: string[];
+  clearedCount: number;
+  dispatchedCount: number;
+  responses: string[];
+  nextSeq: number;
+  pendingStopped: boolean;
+  stoppedAttempts: number;
+  blocked: boolean;
+  attempt: {
+    kind: DispatchKind;
+    includedCount: number;
+    seqStart: number;
+    generationDone: boolean;
+    playbackDone: boolean;
+    listening: boolean | null;
+    responseText: string;
+  } | null;
+};
+
+function loadPersistedRound(): PersistedRound | null {
   try {
-    const raw = localStorage.getItem(LAST_UNLOAD_KEY);
-    localStorage.removeItem(LAST_UNLOAD_KEY); // 标记只用这一次
-    const at = raw ? Number(raw) : NaN;
-    justUnloaded = Number.isFinite(at) && Date.now() - at < 20_000;
+    const raw = localStorage.getItem(OUTBOX_KEY);
+    if (!raw) return null;
+    const parsed: unknown = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      const texts = parsed.filter((t): t is string => typeof t === "string" && t.trim() !== "");
+      if (!texts.length) return null;
+      return {
+        version: 2,
+        turnId: null,
+        texts,
+        clearedCount: 0,
+        dispatchedCount: 0,
+        responses: [],
+        nextSeq: 1,
+        pendingStopped: false,
+        stoppedAttempts: 0,
+        blocked: false,
+        attempt: null,
+      };
+    }
+    if (!parsed || typeof parsed !== "object") return null;
+    const p = parsed as Partial<PersistedRound>;
+    if (!Array.isArray(p.texts) || !p.texts.length) return null;
+    return {
+      version: 2,
+      turnId: typeof p.turnId === "number" ? p.turnId : null,
+      texts: p.texts.filter((t): t is string => typeof t === "string"),
+      clearedCount: typeof p.clearedCount === "number" ? p.clearedCount : 0,
+      dispatchedCount: typeof p.dispatchedCount === "number" ? p.dispatchedCount : 0,
+      responses: Array.isArray(p.responses) ? p.responses.filter((t): t is string => typeof t === "string") : [],
+      nextSeq: typeof p.nextSeq === "number" ? p.nextSeq : 1,
+      pendingStopped: p.pendingStopped === true,
+      stoppedAttempts: typeof p.stoppedAttempts === "number" ? p.stoppedAttempts : 0,
+      blocked: p.blocked === true,
+      attempt:
+        p.attempt && typeof p.attempt === "object"
+          ? {
+              kind: p.attempt.kind === "merge" || p.attempt.kind === "stopped" ? p.attempt.kind : "first",
+              includedCount: typeof p.attempt.includedCount === "number" ? p.attempt.includedCount : 0,
+              seqStart: typeof p.attempt.seqStart === "number" ? p.attempt.seqStart : 1,
+              generationDone: p.attempt.generationDone === true,
+              playbackDone: p.attempt.playbackDone === true,
+              listening: typeof p.attempt.listening === "boolean" ? p.attempt.listening : null,
+              responseText: typeof p.attempt.responseText === "string" ? p.attempt.responseText : "",
+            }
+          : null,
+    };
   } catch {
-    // 存不了就只看导航类型。
-  }
-  if (justUnloaded) return true;
-  try {
-    const nav = performance.getEntriesByType("navigation")[0] as PerformanceNavigationTiming | undefined;
-    return nav?.type === "reload" || performance.navigation?.type === 1;
-  } catch {
-    return false;
+    return null;
   }
 }
 
 class TalkStore {
-  private state: TalkState = {
-    loaded: false,
-    turns: [],
-    mood: "idle",
-    waitingFor: null,
-    emotion: "neutral",
-    resting: false,
-    lines: [],
-    speakingTurn: null,
-    notice: null,
-    characterName: pack.identity.name,
-    greeting: pack.copy.fallbackGreeting,
-  };
+  private state: TalkState;
   private listeners = new Set<() => void>();
   private opened = false;
-  /** 数角色被要求做的事；只有最新的一次继续。 */
-  private run = 0;
+  /** 清空记录时递增，旧的生成/播放异步流程全部作废。 */
+  private epoch = 0;
   private restTimer: ReturnType<typeof setTimeout> | undefined;
-  /** 进入时读到的上次在场时间；这次进入的判断用它，之后持续刷新。 */
-  private lastSeenAt: number | null = null;
-  private seenTimer: ReturnType<typeof setInterval> | undefined;
   /** 页面切到后台的时刻；回到前台时据此判断离开了多久。 */
   private hiddenAt: number | null = null;
+  /** 开场发出（问服务端）的时刻，语音耗时打点用（voiceTiming）。 */
+  private openingSentAt = 0;
+
+  // ----- 连续对话 -----
+  private nextBubbleId = 1;
+  private nextRoundId = 1;
+  private nextAttemptId = 1;
+  private nextJobId = 1;
+  /** 正在进行的这一轮连说；没有为 null。刷新恢复的存档先放
+   *  persistedRound，load 时和服务端记录对账后转成 round。 */
+  private round: Round | null = null;
+  private persistedRound: PersistedRound | null = null;
+  /** 开场还在生成：用户的话先堆积，开场文字到了再派回复，
+   *  回复的上下文包含开场。 */
+  private openingGenerating = false;
+  private openingPlaybackStopped = false;
+  /** 输入框里有正在打的字：短应答播完先不发「用户停下来了」，
+   *  等字发出来合并、或删空了再发。 */
+  private draftActive = false;
+  /** 舞台气泡里现在呈现的是哪一轮的话，删掉那轮时一并清掉。 */
+  private shownTurnId: number | null = null;
+  private playQueue: PlayJob[] = [];
+  private playingJob: PlayJob | null = null;
+  private playbackRunning = false;
+
+  constructor() {
+    const persisted = loadPersistedRound();
+    this.persistedRound = persisted;
+    this.nextBubbleId = (persisted?.texts.length ?? 0) + 1;
+    this.state = {
+      loaded: false,
+      turns: [],
+      mood: "idle",
+      waitingFor: null,
+      emotion: "neutral",
+      resting: false,
+      rested: false,
+      lines: [],
+      speakingTurn: null,
+      userBubbles: persisted
+        ? persisted.texts.slice(persisted.clearedCount).map((text, i) => ({
+            id: persisted.clearedCount + i + 1,
+            text,
+            status: "queued" as const,
+          }))
+        : [],
+      listening: false,
+      notice: null,
+      characterName: pack.identity.name,
+      greeting: pack.copy.fallbackGreeting,
+      soundEnabled: sound.enabled,
+      voiceActive: false,
+    };
+    // 声音状态镜像进 store：顶栏静音键、设置开关、气泡渐隐都读这里。
+    sound.subscribe(() => {
+      if (
+        this.state.soundEnabled !== sound.enabled ||
+        this.state.voiceActive !== sound.voiceActive
+      ) {
+        const voiceJustEnded = this.state.voiceActive && !sound.voiceActive;
+        this.set({ soundEnabled: sound.enabled, voiceActive: sound.voiceActive });
+        // 语音刚播完（或被静音打断），表情回落的计时从这里
+        // 起算（说话时不回落）；只是开关声音不惊动已平静的
+        // 画面和点回来重读的气泡。
+        if (voiceJustEnded && this.state.mood === "idle") this.scheduleRest();
+      }
+    });
+  }
 
   subscribe = (listener: () => void) => {
     this.listeners.add(listener);
@@ -151,19 +431,87 @@ class TalkStore {
     this.set({ turns: known ? turns.map((t) => (t.id === turn.id ? turn : t)) : [...turns, turn] });
   }
 
-  /** 结束正在进行的事，开始新的一次。返回它是否仍是最新的一次。
-   *  新消息、新一轮播放都从这里开始，顺带取消表情回落的计时，
-   *  表情直接跟随新的一轮。 */
-  private begin(): () => boolean {
-    const run = ++this.run;
+  /** 新一轮活动开始：取消表情回落，表情跟随新活动。不打断
+   *  正在朗读/生成的——连续对话里新话只是排队。 */
+  private wake() {
     clearTimeout(this.restTimer);
-    if (this.state.resting) this.set({ resting: false });
-    return () => run === this.run;
+    if (this.state.resting || this.state.rested) this.set({ resting: false, rested: false });
   }
 
-  private fail(notice: string) {
-    this.set({ mood: "idle", waitingFor: null, emotion: "troubled", notice });
-    this.scheduleRest();
+  /** 这一轮的状态存本地，刷新/重进后接得上；轮结束就清掉。 */
+  private persistRound() {
+    try {
+      const round = this.round;
+      if (!round || round.stopped) {
+        localStorage.removeItem(OUTBOX_KEY);
+        return;
+      }
+      const attempt = round.attempt;
+      const persisted: PersistedRound = {
+        version: 2,
+        turnId: round.turnId,
+        texts: round.lines.map((line) => line.text),
+        clearedCount: round.clearedCount,
+        dispatchedCount: round.dispatchedCount,
+        responses: round.responses,
+        nextSeq: round.nextSeq,
+        pendingStopped: round.pendingStopped,
+        stoppedAttempts: round.stoppedAttempts,
+        blocked: round.blocked,
+        attempt: attempt
+          ? {
+              kind: attempt.kind,
+              includedCount: attempt.includedCount,
+              seqStart: attempt.seqStart,
+              generationDone: attempt.generationDone,
+              playbackDone: attempt.playbackDone,
+              listening: attempt.listening,
+              responseText: attempt.responseText,
+            }
+          : null,
+      };
+      localStorage.setItem(OUTBOX_KEY, JSON.stringify(persisted));
+    } catch {
+      // 存不了就只在本次页面内进行。
+    }
+  }
+
+  private setBubbleStatus(ids: number[], status: UserBubble["status"]) {
+    if (!ids.length) return;
+    const wanted = new Set(ids);
+    this.set({
+      userBubbles: this.state.userBubbles.map((b) => (wanted.has(b.id) ? { ...b, status } : b)),
+    });
+  }
+
+  /**
+   * 正式回复播完：它接住的那几行从用户气泡里移除（整泡都接
+   * 住了就整泡淡出），积压的新行原样留着。短应答不走这里。
+   */
+  private clearUserLines(round: Round, upToCount: number) {
+    const target = Math.min(upToCount, round.lines.length);
+    if (target <= round.clearedCount) return;
+    const ids = round.lines.slice(round.clearedCount, target).map((line) => line.id);
+    round.clearedCount = target;
+    this.persistRound();
+    if (!ids.length) return;
+    this.setBubbleStatus(ids, "leaving");
+    setTimeout(() => {
+      const gone = new Set(ids);
+      this.set({ userBubbles: this.state.userBubbles.filter((b) => !gone.has(b.id)) });
+    }, USER_BUBBLE_LEAVE);
+  }
+
+  /** 这一轮结束（正式回复且无积压，或用户停读/删掉）：清存档。 */
+  private endRound(round: Round) {
+    if (this.round === round) this.round = null;
+    this.persistedRound = null;
+    try {
+      localStorage.removeItem(OUTBOX_KEY);
+    } catch {
+      // 存档清不掉也无妨，下次恢复会对账。
+    }
+    if (this.state.listening) this.set({ listening: false });
   }
 
   /** 现在的本地日期时间，开场和回复都按它贴合时段，角色也知道今天几号星期几。 */
@@ -180,29 +528,12 @@ class TalkStore {
     };
   }
 
-  /** 记下「现在还在」：离开时（切后台、关页面）和在场期间定期刷新，
-   *  下次进入就能估离开了多久。存不下也不影响聊天。 */
-  private stampSeen() {
-    try {
-      localStorage.setItem(LAST_SEEN_KEY, String(Date.now()));
-    } catch {
-      // 存不了就下次按最后一轮活动时间估。
-    }
-  }
-
-  private watchSeen() {
-    try {
-      const raw = localStorage.getItem(LAST_SEEN_KEY);
-      const at = raw ? Number(raw) : NaN;
-      this.lastSeenAt = Number.isFinite(at) && at <= Date.now() ? at : null;
-    } catch {
-      this.lastSeenAt = null;
-    }
-    this.stampSeen();
+  /** 监听离开与回来：宿主保活页面时，回来不重新加载，靠
+   *  backInView 判断要不要问新开场。 */
+  private watchReturn() {
     document.addEventListener("visibilitychange", () => {
       if (document.visibilityState === "hidden") {
         this.hiddenAt = Date.now();
-        this.stampSeen();
       } else {
         this.backInView();
       }
@@ -214,36 +545,24 @@ class TalkStore {
     // 只失焦、没切后台（桌面上切到别的窗口）也算离开，同样记时。
     window.addEventListener("blur", () => {
       if (this.hiddenAt === null) this.hiddenAt = Date.now();
-      this.stampSeen();
     });
-    window.addEventListener("pagehide", () => {
-      this.stampSeen();
-      // 记下卸载时刻：下拉刷新/重挂载会在几秒内重新进入，
-      // isRefreshEntry 据此完整重播最后一轮。
-      try {
-        localStorage.setItem(LAST_UNLOAD_KEY, String(Date.now()));
-      } catch {
-        // 同上，存不了就只靠导航类型判断。
-      }
-    });
-    clearInterval(this.seenTimer);
-    this.seenTimer = setInterval(() => {
-      if (document.visibilityState === "visible") this.stampSeen();
-    }, 15_000);
   }
 
   /**
    * 回到前台：宿主可能一直保活着这个页面，回来时并不会重新
    * 加载、也就不会走 load()。离开超过 30 分钟且角色正闲着，就
    * 和重新进入一样问服务端要不要角色重新开口（生成与否仍由
-   * 服务端按间隔判定）；短暂切走切回什么都不做。
+   * 服务端按间隔判定）；短暂切走切回什么都不做。还有没被接住
+   * 的话时不另开场，先把话接上。
    */
   private backInView() {
     const hiddenAt = this.hiddenAt;
     this.hiddenAt = null;
-    this.stampSeen();
     if (!hiddenAt || Date.now() - hiddenAt < REOPEN_AFTER) return;
     if (!this.state.loaded || this.state.mood !== "idle" || this.state.waitingFor) return;
+    if (this.round || this.playQueue.length || this.playingJob) return;
+    // 久别回来，合成通道多半凉了，先静默预热再问新开场。
+    sound.warmUpChannel();
     void this.opening();
   }
 
@@ -253,9 +572,20 @@ class TalkStore {
   async load() {
     if (this.opened) return;
     this.opened = true;
-    this.watchSeen();
+    this.watchReturn();
+    // 进入就静默预热语音合成通道（合成一句短音丢弃，不出声）：
+    // 第一次真合成不用再付冷启动的等待，和读记录、生成开场
+    // 并行走。声音关着时 sound 自己跳过。
+    sound.warmUpChannel();
     try {
       const state = await api.getState({});
+      // 声音偏好：服务端记着上次的选择就按它（换设备也一致）；
+      // 还没选过就用本地记录（或默认开），并存回服务端。
+      if (state.soundEnabled === null) {
+        void api.setSoundEnabled({ enabled: sound.enabled }).catch(() => {});
+      } else if (state.soundEnabled !== sound.enabled) {
+        sound.setEnabled(state.soundEnabled, { silent: true });
+      }
       this.set({
         loaded: true,
         turns: state.turns as Turn[],
@@ -263,116 +593,162 @@ class TalkStore {
         greeting: state.character.greeting,
       });
     } catch {
-      this.fail("之前的对话没能读出来，刷新一下试试。");
+      this.set({ mood: "idle", waitingFor: null, emotion: "troubled", notice: "之前的对话没能读出来，刷新一下试试。" });
+      this.scheduleRest();
       return;
     }
+    // 加载完成前就说出口的话已经成了一轮：直接派，不另开场。
+    if (this.round) {
+      this.maybeDispatchRound();
+      return;
+    }
+    // 上次离开时还有没说完的一轮（在途响应、积压、短应答后
+    // 在听）：先接上它，不另开场。
+    if (await this.restoreRound()) return;
     const last = this.state.turns.at(-1);
     const due = last && last.kind !== "opening" && last.dispatched && (!last.segments || last.moreComing);
-    if (due && this.state.mood === "idle" && Date.now() - Date.parse(last.createdAt) < RESUME_WITHIN) {
-      // 上次的话角色还没回完，先接上那一句，不另开场。
-      const live = this.begin();
-      this.set({ mood: "waiting", waitingFor: "reply", emotion: "thinking" });
-      await this.waitForReply(last.id, live);
+    if (due && Date.now() - Date.parse(last.createdAt) < RESUME_WITHIN) {
+      // 没有本地存档但服务端有一轮还没回完（换设备、存档丢了）：
+      // 按那一轮恢复，用户行逐条回来，响应接着等、接着播。
+      const texts = last.userText.split("\n").filter((t) => t.trim());
+      const round = this.newRound(texts);
+      round.turnId = last.id;
+      round.dispatchedCount = texts.length;
+      this.round = round;
+      this.set({
+        userBubbles: round.lines.map((line) => ({ id: line.id, text: line.text, status: "active" as const })),
+      });
+      const attempt = this.newAttempt(round, "first", texts.length, 1);
+      round.attempt = attempt;
+      round.generating = attempt;
+      this.wake();
+      this.set({ mood: "waiting", waitingFor: "reply", emotion: "thinking", lines: [], notice: null });
+      this.persistRound();
+      void this.pollAttempt(attempt, this.epoch, last);
       return;
     }
     // 是否需要角色先开口由服务端按间隔判定：距上次互动（开场或
-    // 聊天）不到 30 分钟就不生成，直接回到上次对话状态；超过
-    // 就现生成新开场。用户主动下拉/刷新进入时，不生成新开场
-    // 就完整重播最后一轮。
-    await this.opening(isRefreshEntry());
+    // 聊天）不到 30 分钟就不生成，直接回到上次对话状态（最后一号
+    // 气泡全文呈现，不逐句重播）；超过就现生成新开场。
+    await this.opening();
   }
 
   /**
    * 进入时问服务端要不要角色先开口：需要（首次、久别、时段明显变化）
-   * 就现生成并逐句呈现；不需要（刚聊过不久）就把角色最后一轮
-   * 逐句重播一遍（极短间隔除外；用户主动下拉/刷新
-   * 进入时 forceReplay 为真，极短间隔也完整重播），不再生成。
+   * 就现生成并逐句呈现；不需要（刚聊过不久，含极短间隔重进、
+   * 下拉刷新）就不重播上一段，最后一号气泡全文直接呈现，
+   * 停留约 2.5 秒转平静，不再生成。
    */
-  private async opening(forceReplay = false) {
-    const live = this.begin();
+  private async opening() {
+    if (this.openingGenerating) return;
+    const epoch = this.epoch;
+    this.openingGenerating = true;
+    this.openingPlaybackStopped = false;
+    this.openingSentAt = Date.now();
+    this.wake();
     try {
       const { opening } = await api.startOpening(this.localTime());
-      if (!live()) return;
+      if (epoch !== this.epoch) return;
       if (!opening) {
-        await this.restoreLastTurn(forceReplay);
+        this.openingGenerating = false;
+        this.restoreLastTurn();
+        this.maybeDispatchRound();
         return;
       }
       if (!opening.dispatched && !opening.segments) {
+        this.openingGenerating = false;
         this.openingFallback();
+        this.maybeDispatchRound();
         return;
       }
+      if (!this.playingJob && !this.playQueue.length) sound.clearVoice();
       this.set({ mood: "waiting", waitingFor: "opening", emotion: "neutral", lines: [], notice: null });
-      // 开场也走多条气泡：逐条轮询到、逐条播放，补条接着播；
-      // 等待态保持到末条（moreComing 为 false）或超时。
+      // 开场也走多条气泡：逐条轮询到、逐条入播放队列，补条接着
+      // 播；等待态保持到末条（moreComing 为 false）或超时。生成
+      // 期间用户说的话先排队，生成完立刻派回复（朗读可重叠）。
       let current = opening;
       const played = new Set<number>();
       let deadline = Date.now() + REPLY_TIMEOUT;
       while (Date.now() < deadline) {
         const bubbles = bubblesOf(current as Pick<Turn, "bubbles" | "segments">);
+        // 已到的气泡全部句子先并行预热合成，下一条轮到时直接
+        // 出声，不在气泡之间再等一轮合成。
+        const seenAt = Date.now();
+        sound.warm(bubbles.flatMap((bubble) => bubble.segments.map((seg) => seg.text)));
         for (const bubble of bubbles) {
           if (played.has(bubble.seq)) continue;
           played.add(bubble.seq);
-          await this.playBubble(bubble.segments, null, live);
-          if (!live()) return;
+          if (!this.openingPlaybackStopped) {
+            this.enqueueJob({
+              kind: "opening",
+              group: `opening:${opening.id}`,
+              segments: bubble.segments,
+              turnId: null,
+              voiceKey: `opening:${opening.id}:${bubble.seq}`,
+              trace: {
+                label: `opening:${opening.id}:${bubble.seq}`,
+                sendAt: this.openingSentAt,
+                replySeenAt: seenAt,
+              },
+              gapBefore: bubble.seq > 1,
+            });
+          }
           deadline = Date.now() + MORE_TIMEOUT;
         }
-        if (bubbles.length && !current.moreComing) {
-          this.finishSpeaking();
-          await this.refreshTurns();
-          return;
-        }
-        if (played.size && current.moreComing) {
-          this.set({ mood: "waiting", waitingFor: "opening", emotion: "thinking" });
-        }
+        if (bubbles.length && !current.moreComing) break;
         if (current.error && !bubbles.length) break;
         await sleep(POLL_REPLY);
+        if (epoch !== this.epoch) return;
         const result = await api.getOpening({ openingId: opening.id }).catch(() => null);
-        if (!live()) return;
+        if (epoch !== this.epoch) return;
         if (result?.opening) current = result.opening;
       }
-      if (!live()) return;
+      if (epoch !== this.epoch) return;
+      this.openingGenerating = false;
       if (played.size) {
-        this.finishSpeaking();
         await this.refreshTurns();
+        if (epoch !== this.epoch) return;
+        this.maybeDispatchRound();
+        this.maybeFinish();
       } else {
         this.openingFallback();
+        this.maybeDispatchRound();
       }
     } catch {
-      if (live()) this.openingFallback();
+      if (epoch !== this.epoch) return;
+      this.openingGenerating = false;
+      this.openingFallback();
+      this.maybeDispatchRound();
     }
   }
 
   /**
-   * 不生成新开场时回到上次对话：把角色最后一轮（开场白或上次回复）
-   * 逐句累积重播一遍，表情随句切换，播完整段留在气泡里。
-   * 离开不足约 3 分钟的极短间隔再进则不重播，整段全文直接呈现，
-   * 免得进进出出角色反复演；但用户主动下拉/刷新（forceReplay）是
-   * 明说要再看一遍，极短间隔也逐句重播完整一轮。离开时长按上次
-   * 在场时间估；没有记录（第一次来、存不下）时退回最后一轮活动时间。
+   * 不生成新开场时回到上次对话：不逐句重播上一段，最后一号
+   * 气泡全文直接呈现（showLastBubble）。半小时内重进、极短
+   * 间隔重进、下拉刷新都一样；想再看一遍去历史里手动重播。
    */
-  private async restoreLastTurn(forceReplay = false) {
+  private restoreLastTurn() {
     const turn = [...this.state.turns].reverse().find((t) => t.segments && t.segments.length > 0);
     if (!turn?.segments) {
       this.set({ mood: "idle", waitingFor: null, emotion: "neutral", lines: [], notice: null });
       return;
     }
-    const lastActivity = Math.max(
-      ...this.state.turns.flatMap((t) => [Date.parse(t.createdAt), t.repliedAt ? Date.parse(t.repliedAt) : 0]),
-    );
-    const awaySince = this.lastSeenAt ?? lastActivity;
-    if (!forceReplay && Date.now() - awaySince < REPLAY_MIN_GAP) {
-      this.showLastBubble(turn);
-      return;
-    }
-    await this.say(turn);
+    this.showLastBubble(turn);
   }
 
-  /** 不播放：最后一号气泡全文直接留在气泡里，表情先停在最后一句，
-   *  片刻后同样回落到平静，不一直卡在那张脸上。 */
+  /** 全文直达：最后一号气泡全文直接留在气泡里，表情先停在
+   *  最后一句，停留约 2.5 秒后回落到平静、气泡停满 5 秒渐隐，
+   *  不一直卡在那张脸上。但语音不跟着省：最近这一条若还没
+   *  整条播过（上次没等到点按解锁、播到一半离开、当时静音），
+   *  重新进入就补播这一条，排队等第一次点按解锁，和开场语音
+   *  一样；播过的不重复出声。补播还在排队或播放时停留计时
+   *  不起算（scheduleRest 看 voiceActive），播完再停留 2.5 秒
+   *  转平静，字幕不会在声音还在响时先退场。 */
   private showLastBubble(turn: Turn) {
     const bubble = bubblesOf(turn).at(-1);
     const last = bubble?.segments.at(-1);
     if (!bubble || !last) return;
+    this.shownTurnId = turn.id;
     this.set({
       mood: "idle",
       waitingFor: null,
@@ -381,6 +757,12 @@ class TalkStore {
       lines: bubble.segments.map((seg) => seg.text),
       notice: null,
     });
+    const voiceKey = voiceKeyOf(turn, bubble.seq);
+    if (!sound.hasPlayed(voiceKey)) {
+      sound.enqueue(bubble.segments.map((seg) => seg.text), voiceKey, {
+        trace: { label: `${voiceKey}:补播`, replySeenAt: Date.now() },
+      });
+    }
     this.scheduleRest();
   }
 
@@ -407,73 +789,588 @@ class TalkStore {
     this.scheduleRest();
   }
 
-  // ----- 说话 -----
+  // ----- 说话（连续对话） -----
 
-  async send(text: string) {
+  private newRound(texts: string[]): Round {
+    return {
+      id: this.nextRoundId++,
+      turnId: null,
+      lines: texts.map((text) => ({ id: this.nextBubbleId++, text, sentAt: Date.now() })),
+      clearedCount: 0,
+      dispatchedCount: 0,
+      responses: [],
+      nextSeq: 1,
+      attempt: null,
+      generating: null,
+      pendingStopped: false,
+      stoppedAttempts: 0,
+      blocked: false,
+      stopped: false,
+    };
+  }
+
+  private newAttempt(round: Round, kind: DispatchKind, includedCount: number, seqStart: number): Attempt {
+    return {
+      id: this.nextAttemptId++,
+      round,
+      kind,
+      includedCount,
+      seqStart,
+      sentAt: Date.now(),
+      generationDone: false,
+      playbackStarted: false,
+      playbackDone: false,
+      enqueuedSeqs: new Set(),
+      jobsTotal: 0,
+      jobsDone: 0,
+      listening: null,
+      responseText: "",
+      responseRecorded: false,
+      playbackStopped: false,
+      failed: false,
+    };
+  }
+
+  /**
+   * 刷新/重进恢复未说完的一轮：按本地存档恢复用户行与积压，
+   * 再和服务端记录对账——响应在离开期间到了就接着播，在途就
+   * 接着等，短应答已播完就按规则发「用户停下来了」或合并
+   * 积压。这一轮已被删掉（记录不在了）就放弃恢复，走开场。
+   * 返回是否接上了这一轮。
+   */
+  private async restoreRound(): Promise<boolean> {
+    const persisted = this.persistedRound;
+    if (!persisted) return false;
+    this.persistedRound = null;
+    const round = this.newRound(persisted.texts);
+    round.turnId = persisted.turnId;
+    round.clearedCount = Math.min(persisted.clearedCount, persisted.texts.length);
+    round.dispatchedCount = Math.min(persisted.dispatchedCount, persisted.texts.length);
+    round.responses = persisted.responses;
+    round.nextSeq = persisted.nextSeq;
+    round.pendingStopped = persisted.pendingStopped;
+    round.stoppedAttempts = persisted.stoppedAttempts;
+    round.blocked = persisted.blocked;
+    this.round = round;
+    this.set({
+      userBubbles: round.lines.slice(round.clearedCount).map((line) => ({
+        id: line.id,
+        text: line.text,
+        status: round.blocked ? ("queued" as const) : ("active" as const),
+      })),
+    });
+    let turn = round.turnId !== null ? this.state.turns.find((t) => t.id === round.turnId) : undefined;
+    if (round.turnId !== null && !turn) {
+      const result = await api.getTurn({ turnId: round.turnId }).catch(() => null);
+      if (result?.turn) {
+        turn = result.turn as Turn;
+        this.putTurn(turn);
+      }
+    }
+    if (round.turnId !== null && !turn) {
+      // 这一轮的记录已经不在了（被删掉）：行一并清掉，走开场。
+      this.endRound(round);
+      this.set({ userBubbles: [] });
+      return false;
+    }
+    if (round.turnId === null && persisted.attempt) {
+      // 派发请求没回来就离开了：服务端若已记下这一轮，认领它，
+      // 不重复派一份。
+      const last = this.state.turns.at(-1);
+      if (last && last.kind !== "opening" && last.userText === persisted.texts.join("\n")) {
+        round.turnId = last.id;
+        turn = last;
+      }
+    }
+    this.wake();
+    if (persisted.attempt) {
+      const attempt = this.newAttempt(
+        round,
+        persisted.attempt.kind,
+        persisted.attempt.includedCount,
+        persisted.attempt.seqStart,
+      );
+      attempt.generationDone = persisted.attempt.generationDone;
+      attempt.playbackDone = persisted.attempt.playbackDone;
+      attempt.listening = persisted.attempt.listening;
+      attempt.responseText = persisted.attempt.responseText;
+      attempt.responseRecorded = attempt.generationDone && attempt.responseText.length > 0;
+      round.attempt = attempt;
+      if (turn) this.syncAttemptFromTurn(attempt, turn);
+      if (attempt.playbackDone) {
+        // 响应离开前已播完：全文留在气泡里，按播完的规则往下走
+        // （短应答发停下来了/合并积压，正式回复清行结束）。
+        if (turn?.segments) this.showLastBubble(turn);
+        this.transitionAfterPlayback(attempt);
+        return true;
+      }
+      if (round.turnId === null) {
+        // 派发没递到服务端：重新派这一轮。
+        round.attempt = null;
+        this.dispatchAttempt(round, round.responses.length ? "merge" : "first");
+        return true;
+      }
+      round.generating = attempt.generationDone ? null : attempt;
+      this.set({ mood: "waiting", waitingFor: "reply", emotion: "thinking", lines: [], notice: null });
+      if (turn) this.enqueueAttemptBubbles(attempt, turn);
+      if (!attempt.generationDone) void this.pollAttempt(attempt, this.epoch, turn);
+      else if (attempt.jobsTotal === 0 && turn) {
+        // 生成完但气泡没对上（记录被改过）：按已播完收尾，不卡住。
+        attempt.playbackDone = true;
+        if (turn.segments) this.showLastBubble(turn);
+        this.transitionAfterPlayback(attempt);
+      }
+      this.persistRound();
+      return true;
+    }
+    if (round.blocked) {
+      if (turn?.segments) this.showLastBubble(turn);
+      this.set({ mood: "idle", waitingFor: null, notice: pack.copy.replyTimeout });
+      return true;
+    }
+    if (round.pendingStopped) {
+      if (turn?.segments) this.showLastBubble(turn);
+      this.set({ mood: "idle", waitingFor: null, listening: true, notice: null });
+      return true;
+    }
+    // 还没派出去的段落（开场生成期间堆积、旧版本排队消息）：
+    // 直接派给她，不另开场。
+    this.maybeDispatchRound();
+    return true;
+  }
+
+  /**
+   * 用户说一段：第一段立刻派给她；她生成期间的新段在客户端
+   * 堆积、不发，响应开始播放时合并重发；响应播放期间的新段
+   * 同样堆积，播完合并。她正生成或朗读都不打断、不锁输入，
+   * 这段进用户气泡多行里，正式响应完才移除。
+   */
+  send(text: string) {
     const userText = text.trim();
-    if (!userText || this.state.waitingFor === "reply") return;
-    const live = this.begin();
-    this.set({ mood: "waiting", waitingFor: "reply", emotion: "thinking", lines: [], speakingTurn: null, notice: null });
-    try {
-      const turn = (await api.talk({ text: userText, ...this.localTime() })).turn as Turn;
-      if (!live()) return;
-      this.putTurn(turn);
-      if (turn.dispatched) await this.waitForReply(turn.id, live);
-      else this.fail(turn.error ?? "这句话没能递出去，再发一次试试。");
-    } catch {
-      if (live()) this.fail("没发出去，检查一下网络再试。");
+    if (!userText) return;
+    this.wake();
+    let round = this.round;
+    if (!round) {
+      round = this.newRound([]);
+      this.round = round;
+    }
+    const line: RoundLine = { id: this.nextBubbleId++, text: userText, sentAt: Date.now() };
+    round.lines.push(line);
+    round.stoppedAttempts = 0;
+    round.pendingStopped = false;
+    this.set({
+      userBubbles: [...this.state.userBubbles, { id: line.id, text: userText, status: "active" }],
+      listening: false,
+      notice: null,
+    });
+    this.persistRound();
+    if (round.blocked) {
+      // 上次生成失败暂停着：新段说出口就把整轮合并重试。
+      round.blocked = false;
+      this.dispatchAttempt(round, round.turnId !== null ? "merge" : "first");
+      return;
+    }
+    if (round.generating || this.openingGenerating) return; // 堆积，等合并重发
+    const attempt = round.attempt;
+    if (!attempt || attempt.playbackDone || attempt.failed) {
+      this.dispatchAttempt(round, round.turnId !== null ? "merge" : "first");
+    }
+    // 响应正在播放或排队播放：这段是积压，播放开始/播完时合并。
+  }
+
+  /** 输入框打字状态：短应答播完时若有正在打的字，先不发
+   *  「用户停下来了」——字发出来就合并重发，删空了就发停下
+   *  来了。皮肤每次按键都报，只记私有字段不触发渲染。 */
+  noteTyping(hasDraft: boolean) {
+    this.draftActive = hasDraft;
+    if (hasDraft) return;
+    const round = this.round;
+    if (round?.pendingStopped && !round.generating && !this.openingGenerating) {
+      round.pendingStopped = false;
+      this.dispatchAttempt(round, "stopped");
     }
   }
 
-  private async waitForReply(turnId: number, live: () => boolean) {
-    // 多条气泡：逐条轮询到、逐条播放，补条接着播；等待态保持到
-    // 末条（moreComing 为 false）或超时。第一条迟迟不来才算失败；
-    // 补条超时就停在已播的气泡上，不报错、不清掉她说过的话。
-    const played = new Set<number>();
+  /** 能派就派：开场生成完、播放队列空了时接上堆积的话。 */
+  private maybeDispatchRound() {
+    const round = this.round;
+    if (!round || round.stopped || round.generating || round.blocked || this.openingGenerating) return;
+    if (!this.state.loaded) return;
+    if (round.pendingStopped) {
+      if (!this.draftActive) {
+        round.pendingStopped = false;
+        this.dispatchAttempt(round, "stopped");
+      }
+      return;
+    }
+    if (round.lines.length > round.dispatchedCount) {
+      const attempt = round.attempt;
+      if (!attempt || attempt.playbackDone || attempt.failed) {
+        this.dispatchAttempt(round, round.turnId !== null ? "merge" : "first");
+      }
+    }
+  }
+
+  /**
+   * 派一次生成：把这一轮全部段落（原请求加积压）带上她已说
+   * 出口的响应派给她。生成与播放重叠——响应播放时派下一次，
+   * 下一次生成期间上一条照常朗读；同一时间只有一个生成。
+   */
+  private dispatchAttempt(round: Round, kind: DispatchKind) {
+    if (round.stopped || round.generating || this.openingGenerating || this.round !== round) return;
+    const includedCount = kind === "stopped" ? round.dispatchedCount : round.lines.length;
+    const attempt = this.newAttempt(round, kind, includedCount, round.nextSeq);
+    round.attempt = attempt;
+    round.generating = attempt;
+    round.dispatchedCount = includedCount;
+    round.pendingStopped = false;
+    round.blocked = false;
+    this.setBubbleStatus(
+      round.lines.slice(round.clearedCount).map((line) => line.id),
+      "active",
+    );
+    this.wake();
+    this.persistRound();
+    if (!this.playingJob && !this.playQueue.length) {
+      // 她没在说话：新一轮先清掉上一条的补播语音、转等待小点；
+      // 合并/停下来了时上一条响应留在气泡里、句末小点。
+      if (kind === "first") sound.clearVoice();
+      this.set({
+        listening: false,
+        mood: "waiting",
+        waitingFor: "reply",
+        emotion: "thinking",
+        lines: kind === "first" ? [] : this.state.lines,
+        speakingTurn: null,
+        notice: null,
+      });
+    } else {
+      this.set({ listening: false, waitingFor: "reply", notice: null });
+    }
+    void this.runDispatch(attempt, this.epoch);
+  }
+
+  private async runDispatch(attempt: Attempt, epoch: number) {
+    const round = attempt.round;
+    try {
+      const texts = round.lines.map((line) => line.text);
+      const { turn } = await api.talk({
+        text: texts[0] ?? "",
+        texts,
+        turnId: round.turnId ?? undefined,
+        dispatchKind: attempt.kind,
+        priorResponses: round.responses,
+        seqStart: attempt.seqStart,
+        stoppedAgain: attempt.kind === "stopped" && round.stoppedAttempts >= 1,
+        ...this.localTime(),
+      });
+      if (epoch !== this.epoch || round.stopped) return;
+      round.turnId = turn.id;
+      this.putTurn(turn as Turn);
+      this.persistRound();
+      if (!turn.dispatched) {
+        this.failAttempt(attempt, turn.error ?? "这句话没能递出去，再发一次试试。");
+        return;
+      }
+      await this.pollAttempt(attempt, epoch, turn as Turn);
+    } catch {
+      if (epoch === this.epoch && !round.stopped) this.failAttempt(attempt, "没发出去，检查一下网络再试。");
+    }
+  }
+
+  /** 这次派发的响应气泡（编号从 seqStart 起）。 */
+  private attemptBubbles(turn: Turn, attempt: Attempt): Bubble[] {
+    return bubblesOf(turn).filter((bubble) => bubble.seq >= attempt.seqStart);
+  }
+
+  /** 把服务端记录里的响应对到这次派发上（在听标志、全文、编号）。 */
+  private syncAttemptFromTurn(attempt: Attempt, turn: Turn): Bubble[] {
+    const bubbles = this.attemptBubbles(turn, attempt);
+    if (!bubbles.length) return bubbles;
+    attempt.listening = bubbles.at(-1)?.listening ?? false;
+    attempt.responseText = bubbles.flatMap((bubble) => bubble.segments.map((seg) => seg.text)).join("");
+    const maxSeq = Math.max(...bubbles.map((bubble) => bubble.seq));
+    attempt.round.nextSeq = Math.max(attempt.round.nextSeq, maxSeq + 1);
+    return bubbles;
+  }
+
+  /**
+   * 响应气泡到了就入播放队列（短应答和正式回复一样逐句播、
+   * 带语音），已入队的不重复。返回这次新入队的气泡数。
+   */
+  private enqueueAttemptBubbles(attempt: Attempt, turn: Turn): number {
+    const round = attempt.round;
+    const bubbles = this.syncAttemptFromTurn(attempt, turn);
+    if (!bubbles.length) return 0;
+    // 已到的气泡全部句子先并行预热合成，轮到时直接出声。
+    const seenAt = Date.now();
+    sound.warm(bubbles.flatMap((bubble) => bubble.segments.map((seg) => seg.text)));
+    let added = 0;
+    for (const bubble of bubbles) {
+      if (attempt.enqueuedSeqs.has(bubble.seq)) continue;
+      attempt.enqueuedSeqs.add(bubble.seq);
+      attempt.jobsTotal += 1;
+      added += 1;
+      if (!attempt.playbackStopped && !round.stopped && round.turnId !== null) {
+        this.enqueueJob({
+          kind: "reply",
+          group: `turn:${round.turnId}`,
+          segments: bubble.segments,
+          turnId: round.turnId,
+          voiceKey: `turn:${round.turnId}:${bubble.seq}`,
+          trace: {
+            label: `turn:${round.turnId}:${bubble.seq}`,
+            sendAt: attempt.sentAt,
+            replySeenAt: seenAt,
+          },
+          attempt,
+          gapBefore: bubble.seq > attempt.seqStart,
+        });
+      } else {
+        attempt.jobsDone += 1;
+      }
+    }
+    if (attempt.listening && !round.stopped) this.set({ listening: true });
+    this.persistRound();
+    return added;
+  }
+
+  /**
+   * 等一次派发的响应生成：气泡逐条轮询到、逐条入播放队列，
+   * 补条接着播；第一条迟迟不来才算失败（行留着，下一段合并
+   * 重试），补条超时就停在已到的气泡上。文字全到那一刻，若
+   * 响应已在播放且有积压，立刻合并重发下一次。
+   */
+  private async pollAttempt(attempt: Attempt, epoch: number, initial?: Turn) {
+    const round = attempt.round;
+    let current = initial;
     let deadline = Date.now() + REPLY_TIMEOUT;
     while (Date.now() < deadline) {
-      const reply = await api.getTurn({ turnId }).catch(() => null); // 漏掉一次轮询就再问
-      if (!live()) return;
-      const turn = reply?.turn as Turn | null | undefined;
-      if (turn) {
-        this.putTurn(turn);
-        const bubbles = bubblesOf(turn);
-        for (const bubble of bubbles) {
-          if (played.has(bubble.seq)) continue;
-          played.add(bubble.seq);
-          await this.playBubble(bubble.segments, turnId, live);
-          if (!live()) return;
-          deadline = Date.now() + MORE_TIMEOUT;
-        }
-        if (bubbles.length && !turn.moreComing) {
-          this.finishSpeaking();
-          return;
-        }
-        if (played.size && turn.moreComing) {
-          // 补条在途：上一条留在气泡里，表情转思考，等待态保持。
-          this.set({ mood: "waiting", waitingFor: "reply", emotion: "thinking" });
-        }
+      if (current) {
+        const added = this.enqueueAttemptBubbles(attempt, current);
+        if (added > 0) deadline = Date.now() + MORE_TIMEOUT;
+        const bubbles = this.attemptBubbles(current, attempt);
+        if (bubbles.length && !current.moreComing) break;
+        if (current.error && !bubbles.length) break;
       }
       await sleep(POLL_REPLY);
-      if (!live()) return;
+      if (epoch !== this.epoch || round.stopped) return;
+      if (round.turnId === null) return;
+      const reply = await api.getTurn({ turnId: round.turnId }).catch(() => null); // 漏掉一次轮询就再问
+      if (epoch !== this.epoch || round.stopped) return;
+      if (reply?.turn) {
+        current = reply.turn as Turn;
+        this.putTurn(current);
+      }
     }
-    if (!live()) return;
-    if (played.size) this.finishSpeaking();
-    else this.fail(pack.copy.replyTimeout);
+    if (epoch !== this.epoch || round.stopped) return;
+    const bubbles = current ? this.attemptBubbles(current, attempt) : [];
+    if (!bubbles.length) {
+      this.failAttempt(attempt, pack.copy.replyTimeout);
+      return;
+    }
+    this.onAttemptGenerationDone(attempt);
   }
 
-  /** 把一轮旧回复再逐句呈现一遍。 */
+  /** 响应文字全到了：记下她说出口的话；已在播放且有积压就
+   *  合并重发；已经播完（补条超时）就按播完往下走。 */
+  private onAttemptGenerationDone(attempt: Attempt) {
+    if (attempt.generationDone) return;
+    attempt.generationDone = true;
+    const round = attempt.round;
+    if (round.generating === attempt) round.generating = null;
+    if (attempt.responseText && !attempt.responseRecorded) {
+      round.responses.push(attempt.responseText);
+      attempt.responseRecorded = true;
+    }
+    this.persistRound();
+    if (round.stopped || this.round !== round) return;
+    if (
+      attempt.playbackStarted &&
+      round.attempt === attempt &&
+      round.lines.length > round.dispatchedCount
+    ) {
+      this.dispatchAttempt(round, "merge");
+      return;
+    }
+    if (!attempt.playbackDone && attempt.jobsTotal > 0 && attempt.jobsDone >= attempt.jobsTotal) {
+      attempt.playbackDone = true;
+      this.persistRound();
+      this.transitionAfterPlayback(attempt);
+      return;
+    }
+    if (this.state.mood === "waiting") this.set({ waitingFor: this.nextWaitingFor() });
+  }
+
+  /**
+   * 响应开始播放：生成期间堆积的新段在这一刻与原请求合并、
+   * 带上她的响应重发，下一次生成与这次朗读重叠。补条还在
+   * 生成时等文字全到再派（onAttemptGenerationDone）。
+   */
+  private onAttemptPlaybackStarted(attempt: Attempt) {
+    if (attempt.playbackStarted) return;
+    attempt.playbackStarted = true;
+    const round = attempt.round;
+    if (round.stopped || this.round !== round || round.attempt !== attempt || round.generating) return;
+    if (attempt.generationDone && round.lines.length > round.dispatchedCount) {
+      this.dispatchAttempt(round, "merge");
+    }
+  }
+
+  /**
+   * 一次响应播完往下走：正式回复清掉接住的行，有积压合并
+   * 重发、无积压结束这一轮；短应答行不移除，有积压合并
+   * 重发，无积压发「用户停下来了」（正在打字就先在听等着）。
+   */
+  private transitionAfterPlayback(attempt: Attempt) {
+    const round = attempt.round;
+    if (round.stopped || this.round !== round) return;
+    const isLatest = round.attempt === attempt;
+    if (attempt.listening === false) {
+      this.clearUserLines(round, attempt.includedCount);
+      this.set({ listening: false });
+      if (!isLatest || round.generating) return;
+      if (round.lines.length > round.dispatchedCount) {
+        this.dispatchAttempt(round, "merge");
+      } else {
+        this.endRound(round);
+        this.maybeFinish();
+      }
+      return;
+    }
+    // 短应答：行留着，她在听后文。
+    if (!isLatest || round.generating) return;
+    if (attempt.kind === "stopped") {
+      round.stoppedAttempts += 1;
+      if (round.stoppedAttempts >= 2) {
+        // 发了两次「用户停下来了」她还带标记应答：不再循环，
+        // 清行结束这一轮，短应答已记在聊天记录里。
+        this.clearUserLines(round, attempt.includedCount);
+        this.endRound(round);
+        this.maybeFinish();
+        return;
+      }
+    }
+    if (round.lines.length > round.dispatchedCount) {
+      this.dispatchAttempt(round, "merge");
+      return;
+    }
+    if (this.draftActive) {
+      round.pendingStopped = true;
+      this.persistRound();
+      this.set({ listening: true, mood: "idle", waitingFor: null, speakingTurn: null });
+      return;
+    }
+    this.dispatchAttempt(round, "stopped");
+  }
+
+  /** 一次派发失败：行留着不淡出，暂停派发等用户下一段合并
+   *  重试，不自动连环重试；正在朗读的上一条不受影响。 */
+  private failAttempt(attempt: Attempt, notice: string) {
+    if (attempt.failed) return;
+    attempt.failed = true;
+    const round = attempt.round;
+    if (round.generating === attempt) round.generating = null;
+    if (round.attempt === attempt) round.attempt = null;
+    round.blocked = true;
+    round.pendingStopped = false;
+    this.setBubbleStatus(
+      round.lines.slice(round.clearedCount).map((line) => line.id),
+      "queued",
+    );
+    this.persistRound();
+    if (this.playingJob || this.playQueue.length) {
+      this.set({ listening: false, notice, waitingFor: this.nextWaitingFor() });
+    } else {
+      this.set({
+        listening: false,
+        mood: "idle",
+        waitingFor: null,
+        speakingTurn: null,
+        emotion: "troubled",
+        notice,
+      });
+      this.scheduleRest();
+    }
+  }
+
+  /** 历史里手动重播：把一轮旧回复再逐句呈现一遍（进入不重播，
+   *  只有这里明说要再看才逐句演）。正在连续对话（她在说、在
+   *  生成、还有没被接住的话）时不重播，面板里按钮也禁用；
+   *  重播期间用户照样可以说话排队，回复排在重播后面读。 */
   replay(turnId: number) {
     const turn = this.state.turns.find((t) => t.id === turnId);
-    if (!turn?.segments || this.state.waitingFor === "reply") return;
-    void this.say(turn);
+    if (!turn?.segments) return;
+    if (this.playingJob || this.playQueue.length || this.round?.generating || this.openingGenerating) return;
+    if (this.state.userBubbles.some((b) => b.status !== "leaving")) return;
+    const bubbles = bubblesOf(turn);
+    if (!bubbles.length) return;
+    this.wake();
+    sound.clearVoice();
+    // 先同步清掉舞台上的全文、转等待小点，面板关掉那一帧看到
+    // 的就是小点，不会先闪一下完整文字再从第一句播起。第一句
+    // 语音出声那一刻字幕才出现（playBubble 的音画对齐）。
+    this.set({
+      mood: "waiting",
+      waitingFor: "replay",
+      emotion: "neutral",
+      lines: [],
+      speakingTurn: turn.id,
+      notice: null,
+    });
+    sound.warm(bubbles.flatMap((bubble) => bubble.segments.map((seg) => seg.text)));
+    for (const bubble of bubbles) {
+      this.enqueueJob({
+        kind: "replay",
+        group: `replay:${turn.id}`,
+        segments: bubble.segments,
+        turnId: turn.id,
+        voiceKey: voiceKeyOf(turn, bubble.seq),
+        trace: { label: `${voiceKeyOf(turn, bubble.seq)}:重播`, replySeenAt: Date.now() },
+        gapBefore: bubble.seq > 1,
+      });
+    }
   }
 
-  /** 停下正在呈现的回复。 */
+  /**
+   * 停下正在朗读的这一轮：整轮跳过（在途生成到了也只记
+   * 历史），用户行淡出、这一轮结束，不再自动派发。她短应答
+   * 时停读也一样——用户叫停就不追着正式回复。
+   */
   stop() {
-    if (this.state.mood !== "speaking") return;
-    this.begin();
-    this.rest();
+    const job = this.playingJob;
+    if (!job) return;
+    // 同一轮还没读的气泡一并跳过。
+    const skipped = this.playQueue.filter((j) => j.group === job.group);
+    this.playQueue = this.playQueue.filter((j) => j.group !== job.group);
+    for (const j of skipped) j.cancelled = true;
+    job.cancelled = true;
+    if (job.kind === "opening") this.openingPlaybackStopped = true;
+    const round = job.attempt?.round;
+    if (round && this.round === round) {
+      round.stopped = true;
+      if (round.attempt) round.attempt.playbackStopped = true;
+      this.clearUserLines(round, round.lines.length);
+      this.endRound(round);
+    }
+    sound.clearVoice();
+    // 播放循环里 playBubble 的 live 检查会让它退出并接着读
+    // 下一轮；没有下一轮时循环收尾。
+    if (!this.playQueue.length && !this.round?.generating && !this.openingGenerating && !this.round) {
+      this.set({ mood: "idle", waitingFor: null, speakingTurn: null, listening: false });
+      this.scheduleRest();
+    } else if (!this.playQueue.length) {
+      this.set({ mood: "waiting", waitingFor: this.nextWaitingFor(), emotion: "thinking", speakingTurn: null });
+    }
+  }
+
+  /** 开关声音（顶栏静音键与设置开关共用）：立刻生效，选择记下，
+   *  下次进入默认这次的。关掉时正在播的语音立刻停。 */
+  setSoundEnabled(enabled: boolean) {
+    sound.setEnabled(enabled);
+    // 刚打开声音，合成通道可能还是凉的，先静默预热。
+    if (enabled) sound.warmUpChannel();
+    void api.setSoundEnabled({ enabled }).catch(() => {});
   }
 
   /** 档案保存/恢复后，页面上的名字和兜底开场白立刻跟着变。 */
@@ -482,74 +1379,271 @@ class TalkStore {
   }
 
   async clearHistory() {
-    this.begin();
-    this.rest();
-    this.set({ lines: [], emotion: "neutral", notice: null });
+    this.epoch += 1;
+    for (const job of this.playQueue) job.cancelled = true;
+    if (this.playingJob) this.playingJob.cancelled = true;
+    this.playQueue = [];
+    this.playingJob = null;
+    this.playbackRunning = false;
+    if (this.round) this.round.stopped = true;
+    this.round = null;
+    this.persistedRound = null;
+    this.openingGenerating = false;
+    this.draftActive = false;
+    this.shownTurnId = null;
+    try {
+      localStorage.removeItem(OUTBOX_KEY);
+    } catch {
+      // 存档清不掉也无妨。
+    }
+    sound.clearVoice();
+    this.wake();
+    this.set({
+      mood: "idle",
+      waitingFor: null,
+      speakingTurn: null,
+      lines: [],
+      userBubbles: [],
+      listening: false,
+      emotion: "neutral",
+      notice: null,
+    });
     await api.clearHistory({});
     this.set({ turns: [] });
     void this.opening();
   }
 
-  // ----- 逐句呈现回复 -----
-
-  /** 重播/恢复一轮：气泡逐条播，每条逐句累积，条间停顿一下。 */
-  private async say(turn: Turn) {
-    const live = this.begin();
-    const bubbles = bubblesOf(turn);
-    for (const [i, bubble] of bubbles.entries()) {
-      if (i > 0) await sleep(BUBBLE_GAP);
-      if (!live()) return;
-      await this.playBubble(bubble.segments, turn.id, live);
-      if (!live()) return;
+  /**
+   * 删掉「聊过的话」里的一轮（确认在面板里做）：服务端删用户
+   * 文字与她的回应，源自这一轮的记忆、引用它的近况与语音
+   * 缓存一并清理。页面这边：记录移除；若正是进行中的这一轮
+   * 或舞台上呈现的那轮，停播、清行、清气泡，不再派发。
+   */
+  async deleteTurn(turnId: number): Promise<boolean> {
+    const result = await api.deleteTurn({ turnId }).catch(() => null);
+    if (!result?.ok) return false;
+    this.set({ turns: this.state.turns.filter((t) => t.id !== turnId) });
+    const round = this.round;
+    if (round && round.turnId === turnId) {
+      round.stopped = true;
+      if (round.attempt) round.attempt.playbackStopped = true;
+      for (const job of this.playQueue) if (job.group === `turn:${turnId}`) job.cancelled = true;
+      this.playQueue = this.playQueue.filter((job) => job.group !== `turn:${turnId}`);
+      if (this.playingJob?.group === `turn:${turnId}`) this.playingJob.cancelled = true;
+      sound.clearVoice();
+      this.clearUserLines(round, round.lines.length);
+      this.endRound(round);
+      this.set({ mood: "idle", waitingFor: null, speakingTurn: null, listening: false, lines: [] });
+      this.shownTurnId = null;
+    } else if (this.shownTurnId === turnId || this.state.speakingTurn === turnId) {
+      for (const job of this.playQueue) if (job.turnId === turnId) job.cancelled = true;
+      this.playQueue = this.playQueue.filter((job) => job.turnId !== turnId);
+      if (this.playingJob?.turnId === turnId) this.playingJob.cancelled = true;
+      sound.clearVoice();
+      this.shownTurnId = null;
+      this.set({ mood: "idle", waitingFor: null, speakingTurn: null, lines: [] });
     }
-    if (live()) this.finishSpeaking();
+    return true;
+  }
+
+  // ----- 播放队列 -----
+
+  private enqueueJob(job: Omit<PlayJob, "id" | "cancelled">) {
+    this.playQueue.push({ ...job, id: this.nextJobId++, cancelled: false });
+    void this.runPlayback();
+  }
+
+  /** 等待态该显示什么：响应在生成、开场在生成、还是队列里
+   *  下一条气泡的种类。 */
+  private nextWaitingFor(): WaitingFor {
+    if (this.round?.generating) return "reply";
+    if (this.openingGenerating) return "opening";
+    const next = this.playQueue[0] ?? this.playingJob;
+    if (next) return next.kind === "reply" ? "reply" : next.kind;
+    return null;
+  }
+
+  /** 一条气泡播完：这次响应的气泡都播完且生成完了，就是响应
+   *  播完，按短应答/正式回复往下走（清行、合并、停下来了）。 */
+  private countJobDone(job: PlayJob) {
+    const attempt = job.attempt;
+    if (!attempt) return;
+    attempt.jobsDone += 1;
+    if (
+      attempt.generationDone &&
+      !attempt.playbackDone &&
+      attempt.jobsTotal > 0 &&
+      attempt.jobsDone >= attempt.jobsTotal
+    ) {
+      attempt.playbackDone = true;
+      this.persistRound();
+      this.transitionAfterPlayback(attempt);
+    }
+  }
+
+  /** 播放循环：气泡一条一条读，读完一条接着下一条（回复、
+   *  开场、重播同队）。队列空了就收尾或转等待生成。 */
+  private async runPlayback() {
+    if (this.playbackRunning) return;
+    this.playbackRunning = true;
+    const epoch = this.epoch;
+    try {
+      while (this.playQueue.length) {
+        const job = this.playQueue.shift();
+        if (!job) break;
+        this.playingJob = job;
+        if (job.gapBefore && !job.cancelled) await sleep(BUBBLE_GAP);
+        if (epoch !== this.epoch) return;
+        if (!job.cancelled) await this.playBubble(job, epoch);
+        if (epoch !== this.epoch) return;
+        this.playingJob = null;
+        this.countJobDone(job);
+        if (!this.playQueue.length) {
+          // 她说完了这一条：有积压还没派的接上派（响应播完的
+          // 合并/停下来了已在 countJobDone 里处理，这里兜底）。
+          this.maybeDispatchRound();
+          const round = this.round;
+          if (round?.generating || this.openingGenerating) {
+            // 下一条还在生成（补条/合并重发/开场）：上一条留在
+            // 气泡里句末小点，她想一下接着说；积压的行在下部叠着。
+            this.set({
+              mood: "waiting",
+              waitingFor: this.nextWaitingFor(),
+              emotion: "thinking",
+              speakingTurn: null,
+            });
+          } else if (round?.pendingStopped) {
+            // 短应答播完、用户正在打字：她在听，气泡留着不渐隐。
+            this.set({ mood: "idle", waitingFor: null, speakingTurn: null, listening: true });
+          } else if (round?.blocked) {
+            // 生成失败暂停派发时不装等待，停在提示上。
+            this.set({ mood: "idle", waitingFor: null, speakingTurn: null });
+            this.scheduleRest();
+          } else {
+            this.maybeFinish();
+          }
+        }
+      }
+    } finally {
+      if (epoch === this.epoch) {
+        this.playbackRunning = false;
+        this.playingJob = null;
+      }
+    }
+  }
+
+  /** 全都忙完了：气泡里是最后一号气泡全文，表情停留片刻再
+   *  回落平静。还有排队/生成/播放就什么都不做。 */
+  private maybeFinish() {
+    if (this.playingJob || this.playQueue.length) return;
+    if (this.round?.generating || this.openingGenerating) return;
+    if (this.round && !this.round.blocked) return;
+    if (this.state.mood === "idle" && this.state.waitingFor === null) {
+      this.scheduleRest();
+      return;
+    }
+    this.set({ mood: "idle", waitingFor: null, speakingTurn: null });
+    this.scheduleRest();
   }
 
   /**
    * 播一条气泡：句子逐句追加、整条都留在气泡里，表情随当前句
    * 切换；新一条气泡从空泡开始（上一条留在历史里）。播完不停
-   * 表情——收尾（回落平静）由 finishSpeaking 在末条后做。
+   * 表情——收尾（回落平静）由 maybeFinish 在全忙完后做。
    */
-  private async playBubble(segments: Segment[], turnId: number | null, live: () => boolean) {
+  private async playBubble(job: PlayJob, epoch: number) {
+    const live = () => epoch === this.epoch && !job.cancelled;
+    // 整条气泡的句子同时入队、各自并行合成，拿回每句的开始
+    // 与播完信号。逐句放行：呈现到这一句才放行它出声（语音
+    // 不抢在上一句字幕的最短停留前面），字幕等这一句真正
+    // 开始出声才出现（不等预加载好就先亮字），然后停在当前
+    // 句等它播完，与最短阅读时长取长，播完才进下一句，音画
+    // 对齐。没点按解锁时语音排队、字幕停在上一句（第一句还
+    // 没出现时是等待小点），第一次点按后开播、字幕同一刻
+    // 出现。声音关闭时信号为空，不等待，照常按阅读节奏走；
+    // 中途静音/打断/合成失败信号立刻放行，字幕照常出现；
+    // 合成迟迟不来也有超时兜底，先出字幕。整条播完后 sound
+    // 按 voiceKey 记进播过名单。
+    const voice = sound.enqueue(job.segments.map((segment) => segment.text), job.voiceKey, {
+      paced: true,
+      trace: job.trace,
+    });
     const shown: string[] = [];
-    for (const segment of segments) {
+    for (const [i, segment] of job.segments.entries()) {
+      if (!live()) return;
+      voice.release(i);
+      const started = voice.started[i];
+      if (started) await this.waitVoiceStart(started, live);
       if (!live()) return;
       shown.push(segment.text);
+      const shownAt = Date.now();
+      this.shownTurnId = job.turnId;
       this.set({
         mood: "speaking",
-        waitingFor: null,
+        waitingFor: this.nextWaitingFor(),
         emotion: segment.emotion,
         lines: [...shown],
-        speakingTurn: turnId,
+        speakingTurn: job.turnId,
         notice: null,
       });
-      await sleep(readingTime(segment.text));
+      // 响应开始播放的这一刻：生成期间堆积的新段与原请求合并
+      // 重发，下一次生成与这次朗读重叠。
+      if (i === 0 && job.attempt) this.onAttemptPlaybackStarted(job.attempt);
+      // 先等语音播完（事件驱动），再补足字幕最短停留的剩余
+      // 时间：语音本身比阅读时长还长时，播完立刻进下一句、
+      // 放行下一句出声，不再被一个从头计的 sleep 定时器拖住
+      // （页面切后台时定时器会被系统推迟，实测句间因此多等
+      // 数秒，语音明明早合成好了却不出声）。
+      const waitVoice = voice.done[i];
+      if (waitVoice) await waitVoice;
+      const remaining = shownAt + readingTime(segment.text) - Date.now();
+      if (remaining > 0) await sleep(remaining);
       if (!live()) return;
     }
   }
 
-  /** 末条播完：气泡里是最后一号气泡全文，表情停留片刻再回落平静。 */
-  private finishSpeaking() {
-    this.set({ mood: "idle", waitingFor: null, speakingTurn: null });
-    this.scheduleRest();
+  /**
+   * 等一句语音真正开始出声（或失败/静音/打断放行）：字幕在
+   * 这一刻才出现。还没点按解锁时语音在排队，不计超时——等
+   * 第一次点按开播，字幕与声音同一刻开始，不先把字亮出来
+   * 等声音；已解锁却迟迟不出声（合成卡住）才超时先出字幕，
+   * 不让合成卡住整条回复，声音到了后续句子重新对齐。
+   */
+  private async waitVoiceStart(started: Promise<boolean>, live: () => boolean) {
+    let settled = false;
+    void started.then(() => {
+      settled = true;
+    });
+    const deadline = Date.now() + VOICE_START_TIMEOUT;
+    while (!settled && live()) {
+      if (Date.now() >= deadline && !sound.awaitingUnlock) return;
+      await sleep(150);
+    }
   }
 
-  private rest() {
-    this.set({ mood: "idle", waitingFor: null, speakingTurn: null });
-    this.scheduleRest();
-  }
-
-  /** 表情回落：当前表情停留约 2.5 秒，然后平滑渐变回平静
-   *  （和逐句切换同一套，只渐变不眨眼）。期间用户发新
-   *  消息或新一轮播放开始，begin() 会取消计时。已是平静则
-   *  什么都不做。 */
+  /** 回落：说完停留约 2.5 秒，然后表情平滑渐变回平静（和
+   *  逐句切换同一套，只渐变不眨眼，800ms）；气泡全亮停满
+   *  5 秒再用 2 秒渐隐，由 Stage 自己计时，不跟表情同刻。
+   *  末句本就是平静也走同一套停留与回落，
+   *  气泡渐隐的时刻不因末句表情而变。还有没被接住的话、正在
+   *  生成或朗读时不回落；生成失败留着的话不挡表情回落。 */
   private scheduleRest() {
+    if (this.state.mood !== "idle" || this.state.resting || this.state.rested) return;
+    if (this.playingJob || this.playQueue.length || this.round?.generating || this.openingGenerating) return;
+    if (this.round && !this.round.blocked) return;
     clearTimeout(this.restTimer);
-    if (this.state.emotion === "neutral") return;
     this.restTimer = setTimeout(() => {
-      if (this.state.emotion === "neutral" || this.state.mood !== "idle") return;
+      if (this.state.mood !== "idle" || this.state.resting || this.state.rested) return;
+      if (this.playingJob || this.playQueue.length || this.round?.generating || this.openingGenerating) return;
+      if (this.round && !this.round.blocked) return;
+      // 语音还在播（或排队等解锁）就不回落，她还在说话；
+      // 播完时 sound 的通知会重新起算这个计时。
+      if (sound.voiceActive) return;
       this.set({ emotion: "neutral", resting: true });
-      this.restTimer = setTimeout(() => this.set({ resting: false }), EXPRESSION_FADE + 100);
+      this.restTimer = setTimeout(
+        () => this.set({ resting: false, rested: true }),
+        EXPRESSION_FADE,
+      );
     }, REST_AFTER);
   }
 }

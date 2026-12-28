@@ -24,6 +24,11 @@ const fieldsProxy = `const FIELDS = new Proxy({}, { get: () => new Proxy({}, { g
 const seamsPlugin = {
   name: "standalone-seams",
   setup(buildApi) {
+    // @space/privileged 是空间构建生成的特权契约描述符，仓库里
+    // 带同一份生成文件（server/.generated/），打包期指过去。
+    buildApi.onResolve({ filter: /^@space\/privileged$/ }, () => ({
+      path: join(root, "server", ".generated", "privileged.contract.ts"),
+    }));
     buildApi.onLoad({ filter: /client\/src\/skin\/Composer\.tsx$/ }, async (args) => {
       let contents = await readFile(args.path, "utf8");
       contents = contents
@@ -47,6 +52,7 @@ await build({
   format: "esm",
   target: "node22",
   minify: false,
+  plugins: [seamsPlugin],
 });
 
 await build({

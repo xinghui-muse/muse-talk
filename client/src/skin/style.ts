@@ -1,8 +1,15 @@
 // 皮肤的样式表，以字符串形式放进 <style>。布局在这里，颜色 token
 // 与角色取景在角色包主题里（pack.themeCss，先于本表插入）；时段
 // 切换靠 .scene-day / .scene-evening 的 token。人物是半身近景全屏
-// 铺底，气泡底边锚定在下巴下方向上长——worldsim 聊聊的呈现。
+// 铺底，她的气泡顶边固定在下巴下方、从上向下展开，尾巴始终
+// 贴近她；逐句累积的呈现与 worldsim 聊聊同源，展开方向是
+// 本空间自己的（2026-12-28 定，见 chat/SYNC.md）。
+import { EXPRESSION_FADE } from "../chat/timing";
 import { pack } from "../pack";
+
+/** 气泡渐隐时长：说完全亮停留 5 秒（Stage 的 FADE_HOLD）
+ *  后，用 2 秒慢慢退场（2026-12-28 定）。 */
+const BUBBLE_FADE = 2_000;
 
 export const CSS = pack.themeCss + `
 .mt {
@@ -43,6 +50,8 @@ export const CSS = pack.themeCss + `
 .said {
   width: fit-content; max-width: 84%; margin-left: auto; padding: 9px 15px; border-radius: 18px 18px 5px 18px;
   background: var(--accent); color: var(--on-accent); font-size: 14px; overflow-wrap: anywhere;
+  /* 连续对话一批连说的话在记录里一句一行。 */
+  white-space: pre-line;
 }
 
 /* ---------- 角色本人 ---------- */
@@ -54,10 +63,10 @@ export const CSS = pack.themeCss + `
 .chat-person { position: absolute; inset: 0; z-index: 0; overflow: hidden; filter: var(--portrait-filter); transition: filter 1.6s; }
 .chat-person-backdrop { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; transform: scale(1.12); filter: blur(34px) brightness(0.82) saturate(1.02); }
 .chat-person-static { position: absolute; max-width: none; object-fit: cover; }
-/* 静态回退时表情交叉淡化：与 shader 同一 800ms 平滑过渡
+/* 静态回退时表情交叉淡化：与 shader 同一时长平滑过渡
    （对应 worldsim-web theme.css 的 .expr-fade）。 */
 @keyframes exprFade { from { opacity: 0; } to { opacity: 1; } }
-.expr-fade { animation: exprFade 0.8s ease both; }
+.expr-fade { animation: exprFade ${EXPRESSION_FADE}ms ease both; }
 /* 画布验证画出人才淡入盖住静态图（黑帧守卫，见 ChatPerson）。 */
 .chat-person-canvas { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; transition: opacity 0.3s; }
 .chat-person-canvas.live { opacity: 1; }
@@ -67,10 +76,10 @@ export const CSS = pack.themeCss + `
 /* ---------- 顶栏 ---------- */
 .topbar { position: relative; z-index: 3; display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: calc(12px + env(safe-area-inset-top)) 16px 8px; }
 .who { display: flex; align-items: center; gap: 10px; min-width: 0; padding: 5px 18px 5px 5px; border-radius: 999px; }
-/* 顶栏小头像和大图同节奏：约 800ms 交叉淡化，不硬切；
-   半身图在圆框里只裁脸（裁切参数在角色包主题里）。 */
+/* 顶栏小头像和大图同节奏：交叉淡化时长同取 EXPRESSION_FADE，
+   不硬切；半身图在圆框里只裁脸（裁切参数在角色包主题里）。 */
 .who .avatar { position: relative; flex: none; width: 38px; height: 38px; overflow: hidden; border-radius: 50%; }
-.who .avatar img { position: absolute; max-width: none; height: auto; opacity: 0; transition: opacity 0.8s ease-in-out; }
+.who .avatar img { position: absolute; max-width: none; height: auto; opacity: 0; transition: opacity ${EXPRESSION_FADE}ms ease-in-out; }
 .who .avatar img.shown { z-index: 1; opacity: 1; }
 .who > div { min-width: 0; }
 .who h1 { overflow: hidden; font-size: 15px; font-weight: 700; line-height: 1.35; text-overflow: ellipsis; white-space: nowrap; }
@@ -84,30 +93,102 @@ export const CSS = pack.themeCss + `
 .topbar .round[aria-expanded="true"] { background: var(--accent); color: var(--on-accent); }
 
 /* ---------- 气泡槽 ---------- */
-/* 脸占上半部（下巴在画面高约 41% 处）。气泡槽高固定、底边贴
-   输入框：气泡底边锚定向上长，顶边最高也停在下巴下方、留一
-   截脖子和胸口；槽高足够整段完整显示，只有极长回复才在气泡
-   内滚动；短回复贴着输入框，不在中间留一截空。 */
-.stage { position: relative; z-index: 2; display: flex; flex-direction: column; justify-content: flex-end; min-height: 0; padding: 0 14px; transition: padding 0.3s; }
-.speech { display: flex; flex-direction: column; align-items: center; justify-content: flex-end; gap: 8px; width: 100%; max-width: 640px; height: 28svh; margin: 0 auto; }
-/* 等角色回复时你刚说的话：点缀色气泡，槽里右侧，底边与角色的
-   气泡同一条线，回复开始时衔接进来。 */
-.pending { display: flex; justify-content: flex-end; width: 100%; animation: appear 0.25s ease-out; }
-.pending .said { display: -webkit-box; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 3; }
-/* 磨砂玻璃的气泡：半透明透出角色和场景的光，模糊保证文字清晰。
-   没有小尾巴——玻璃尾巴透不出和本体一样的光，浮着的一片和
-   顶栏、输入框是同一家人。左对齐、宽度固定（不随内容收缩）：
-   逐句追加时已呈现的文字排版位置不动，泡泡底边锚定只向上
-   长高，新句只接在后面。高度贴合内容（一句就一行高，
+/* 脸占上半部（下巴在画面高约 41% 处）。气泡槽高固定（就是
+   从前底边锚定、向上长时的最大高度）、槽底贴输入框，所以
+   槽顶就是从前最大显示时的顶边，停在下巴下方留一截脖子和
+   胸口。她的气泡顶边钉在槽顶、从上向下展开：刚开口只有
+   一句时尾巴也贴近她，不再离她老远；逐句长高只动底边。
+   用户的话仍贴在输入框上方靠右小一号，两个气泡之间的空隙
+   随她长高收窄；两者都长到封顶时各自内滚，谁都不往上顶
+   脸、也不压输入框。max-height: 100% 是键盘弹起、舞台被
+   压矮时槽跟着舞台走，不溢出到输入框后面。 */
+.stage { position: relative; z-index: 2; display: flex; flex-direction: column; justify-content: flex-end; min-height: 0; padding: 0 14px; }
+.speech { position: relative; display: flex; flex-direction: column; align-items: center; justify-content: flex-start; gap: 8px; width: 100%; max-width: 640px; height: 44svh; max-height: 100%; margin: 0 auto; }
+/* 用户的话：一个气泡、多行累积、一个尖。连发的每段是泡里的
+   一行，她响应完哪批那几行收起移除，没被接住的留着；整泡都
+   响应完时整泡淡出。尖尾巴朝下指向输入框，和泡体同一条轮廓
+   一体成型（轮廓按实际尺寸现算、写进 clip-path，见 Stage）：
+   底下多留 10px 是尖的那一截，clip 之前的默认形状先把这截
+   藏掉，免得第一帧露出一块方底。 */
+.user-stack {
+  /* margin-top: auto 把用户气泡钉在槽底贴输入框；她的气泡
+     向下长高时先吃掉中间的空隙，吃完才轮到两边封顶内滚。 */
+  display: flex; justify-content: flex-end; align-self: stretch; flex: 0 1 auto; min-height: 0;
+  margin-top: auto; padding: 2px 2px 0;
+}
+.user-said {
+  position: relative; max-width: 78%; margin-left: 0; padding: 7px 12px 17px; border-radius: 16px;
+  clip-path: inset(0 0 10px 0 round 16px);
+  font-size: 13px; line-height: 1.5; animation: appear 0.25s ease-out;
+  transition: opacity 0.52s ease;
+}
+.user-said.leaving { opacity: 0; pointer-events: none; }
+/* 行多了在泡内滚动（封顶和从前叠层一样），新一句贴着输入框。 */
+.user-lines {
+  max-height: 16svh; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: none;
+}
+.user-lines::-webkit-scrollbar { display: none; }
+.user-line-wrap {
+  display: grid; grid-template-rows: 1fr; opacity: 1;
+  transition: grid-template-rows 0.52s ease, opacity 0.52s ease;
+  animation: userLineIn 0.25s ease-out;
+}
+@keyframes userLineIn { from { opacity: 0; transform: translateY(4px); } }
+/* 被她响应完的行：连高度一起收起移除，剩下的行补上来。 */
+.user-line-wrap.leaving { grid-template-rows: 0fr; opacity: 0; }
+.user-line-inner { min-height: 0; overflow: hidden; padding-bottom: 3px; }
+.user-line-wrap:last-child .user-line-inner { padding-bottom: 0; }
+.user-line {
+  display: -webkit-box; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 4;
+  transition: opacity 0.4s ease;
+}
+/* 还没递到她手里的那行略淡，发给她了就全亮。 */
+.user-line.queued { opacity: 0.82; }
+/* 磨砂玻璃的气泡：半透明透出角色和场景的光，模糊保证文字清晰，
+   和顶栏、输入框是同一家人。左对齐、宽度固定（不随内容收缩）：
+   逐句追加时已呈现的文字排版位置不动，泡泡顶边钉在槽顶只
+   向下长高，新句只接在后面。高度贴合内容（一句就一行高，
    min-height 只是等角色开口时的占位），长高由 Stage 里的同步
    动画平滑过渡；超长时槽高封顶、泡内滚动，长高与滚动同一
    动画推进，溢出那一刻不抖。 */
 .bubble {
-  position: relative; display: flex; flex-direction: column; justify-content: flex-start; width: 100%; min-height: 52px; max-height: 100%; overflow: hidden;
-  padding: 13px 19px; border: 1px solid var(--bubble-line); border-radius: 18px;
-  background: var(--bubble-sheen), var(--bubble); color: var(--on-bubble); text-align: left; box-shadow: var(--bubble-shadow);
-  -webkit-backdrop-filter: blur(18px) saturate(1.12); backdrop-filter: blur(18px) saturate(1.12);
+  /* 泡体本身只管排版：玻璃、边线、阴影都在下面两层上，跟着
+     泡体+尖尾巴的同一条轮廓走（轮廓按实际尺寸现算，见
+     Stage）。overflow 不能 hidden：尖要探出顶边。文字由内层
+     p 自己滚动裁切。 */
+  position: relative; display: flex; flex-direction: column; justify-content: flex-start; width: 100%; min-height: 52px; max-height: 100%;
+  padding: 13px 19px; color: var(--on-bubble); text-align: left;
+  /* 回来得快：新一轮说话或点回来时 0.35s 亮起；退场是
+     说完停留 5 秒后 2 秒渐隐（见 .faded）。 */
+  transition: opacity 0.35s ease;
 }
+/* 聊天完成、气泡全亮停留 5 秒后开始渐隐，2 秒慢慢退场
+   （表情先转平静，气泡多留一会儿），画面只剩角色；
+   点舞台可唤回（Stage 里）。渐隐后不挡舞台的点击，文字
+   仍在 DOM 里。 */
+.bubble.faded { opacity: 0; pointer-events: none; transition-duration: ${BUBBLE_FADE}ms; }
+/* 玻璃层：向上多占尖的那一截（11px），clip-path 是泡体+尖的
+   一条轮廓——同材质一整块，尖里透出的光和泡里是同一块玻璃，
+   背景模糊也只算一次。阴影用 drop-shadow 跟着轮廓走（含尖），
+   不再是矩形的 box-shadow。clip 写入前的默认形状先藏掉尖那
+   一截，免得第一帧露出一块方顶。 */
+.bubble-glass {
+  position: absolute; left: 0; right: 0; top: -11px; bottom: 0;
+  background: var(--bubble-sheen), var(--bubble);
+  -webkit-backdrop-filter: blur(18px) saturate(1.12); backdrop-filter: blur(18px) saturate(1.12);
+  clip-path: inset(11px 0 0 0 round 18px);
+  filter: var(--bubble-drop);
+  pointer-events: none;
+}
+/* 边线层：同一条轮廓描一圈，顶边在尖的根部自然断开、顺着尖
+   的两侧连上去——边线连续，没有贴三角时断开的那一截。 */
+.bubble-outline {
+  position: absolute; left: 0; top: -11px; width: 100%; height: calc(100% + 11px);
+  overflow: visible; pointer-events: none;
+}
+.bubble-outline path { fill: none; stroke: var(--bubble-line); stroke-width: 1; }
+.bubble > p, .bubble > .dots { position: relative; z-index: 1; }
+.timing-lines { display: grid; gap: 3px; font-size: 13px; line-height: 1.55; color: var(--muted); }
 /* min-height: 0 让超长的话在气泡内滚动，而不是溢出到输入框后面。
    累积呈现：每句是一个 .seg，新追加的那句淡入，前面的留在原地。
    不用 text-wrap: balance，免得每追加一句整段重新排版跳动。
@@ -146,15 +227,25 @@ export const CSS = pack.themeCss + `
 .composer form:focus-within { border-color: var(--accent); box-shadow: var(--bubble-shadow), 0 0 0 3px color-mix(in srgb, var(--accent) 24%, transparent); }
 /* 整个胶囊显示焦点。宿主给输入框的焦点框是矩形，和胶囊不合，要用 !important 去掉。 */
 .composer input, .composer input:focus, .composer input:focus-visible {
-  flex: 1; min-width: 0; height: 44px; margin: 0; padding: 0 8px 0 16px; border: 0 !important; border-radius: 999px; outline: 0 !important; box-shadow: none !important;
+  flex: 1; min-width: 0; height: 44px; margin: 0; padding: 0 8px 0 6px; border: 0 !important; border-radius: 999px; outline: 0 !important; box-shadow: none !important;
   background: transparent !important; color: var(--text); font: inherit; font-size: 16px; -webkit-appearance: none; appearance: none;
 }
 .composer input::placeholder { color: var(--muted); opacity: 1; }
+/* 没有麦克风的浏览器（识别器不存在）输入框回到原来的左边距。 */
+.composer form:not(.has-mic) input { padding-left: 16px; }
 .act { background: var(--accent); color: var(--on-accent); }
 .act:disabled { background: var(--fill); color: var(--muted); }
+/* 左边的麦克风和右边的发送圆钮对应：平时淡色，录音时点缀色
+   底加一圈呼吸的光，和发送钮同为实心圆。 */
+.mic { color: var(--muted); }
+.mic.recording { background: var(--accent); color: var(--on-accent); animation: listen 1.4s ease-in-out infinite; }
+.mic-note { width: fit-content; max-width: 100%; margin: 0 auto 8px; }
 @keyframes listen { 50% { box-shadow: 0 0 0 5px color-mix(in srgb, var(--accent) 16%, transparent); } }
 
 /* ---------- 面板 ---------- */
+/* 面板是最上层的弹出浮层：盖在气泡与输入框之上，打开关闭都
+   不挪动、不收窄它们——聊天区保持无面板时的居中位置与宽度，
+   没有避让位移。手机上底部抽屉、宽屏右侧浮卡，都是浮层。 */
 .scrim { position: absolute; inset: 0; z-index: 4; }
 .panel {
   position: absolute; right: 0; bottom: 0; left: 0; z-index: 5; display: flex; flex-direction: column; max-height: 66%;
@@ -167,6 +258,10 @@ export const CSS = pack.themeCss + `
 .panel-body { overflow-y: auto; overscroll-behavior: contain; padding: 4px; }
 .hint { padding: 8px 0; color: var(--muted); font-size: 14px; }
 .panel article { display: grid; gap: 10px; padding: 10px 0 14px; }
+.said-row { display: flex; align-items: flex-start; justify-content: flex-end; gap: 8px; }
+.said-row .said { margin-left: 0; min-width: 0; }
+.delete-turn { flex: none; }
+.delete-confirm { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 13px; color: var(--muted); }
 .reply { display: flex; align-items: flex-start; gap: 10px; max-width: 94%; }
 .reply .face { position: relative; width: 36px; height: 36px; flex: none; overflow: hidden; border-radius: 50%; }
 .reply .face img { position: absolute; max-width: none; height: auto; }
@@ -180,6 +275,7 @@ export const CSS = pack.themeCss + `
 .memory-block .hint { padding: 4px 0 2px; }
 .memory-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .setting { display: grid; justify-items: start; padding: 14px 0; border-bottom: 1px solid var(--line); }
+.setting-head { display: flex; align-items: center; justify-content: space-between; width: 100%; }
 .setting:last-child { border-bottom: 0; }
 .setting h3 { font-weight: 700; }
 .setting p { color: var(--muted); font-size: 13px; }
@@ -254,17 +350,19 @@ export const CSS = pack.themeCss + `
 }
 .archive-field textarea:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
 
-/* 手机上气泡槽略高一点，一句话三四行也能完整读完。 */
+/* 手机上脸占得更大，气泡槽收矮一点、槽底仍贴输入框，顶边
+   就往下让出一截脖子，不贴着下巴（2026-12-28 手机实测
+   反馈顶边太高）；气泡封顶不变，一句话三四行照样读得完。 */
 @media (max-width: 700px) {
-  .speech { height: 30svh; }
-  .bubble { padding: 12px 17px; }
+  .speech { height: 41svh; }
+  .bubble { max-height: 32svh; padding: 12px 17px; }
   .bubble p { line-height: 1.7; }
+  .user-lines { max-height: 18svh; }
 }
 
 @media (min-width: 960px) {
   .scrim { display: none; }
   .panel { top: calc(72px + env(safe-area-inset-top)); right: 20px; bottom: 88px; left: auto; width: 380px; max-height: none; padding-bottom: 12px; border: 1px solid var(--line); border-radius: 24px; }
-  .has-panel .stage { padding-right: 420px; }
 }
 
 @media (prefers-reduced-motion: reduce) {

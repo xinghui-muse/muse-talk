@@ -2,14 +2,19 @@
 //
 // 页面把用户说的话发来（talk），Muse 的 agent 在一个任务里以角色的
 // 身份回复：逐句送回带表情的句子（saveReply），文字在页面逐句显示、
-// 切换表情。纯文字，没有语音。值得记住的事由 agent 存下（remember）。
+// 切换表情。声音开着时，页面每句单独并行要语音（synthesizeSpeech，
+// 服务端合成并缓存；每句等语音真正开始出声字幕才出现，文字停在
+// 当前句等语音播完再进下一句；进入时 warmVoice 静默预热合成
+// 通道）。值得记住的事
+// 由 agent 存下（remember）。
 // 角色专属文案（名字、代词、同步说明）取自角色包（pack.ts 接缝）。
 //
 // agent 调用的动作（saveReply、fetchBackground、remember）不能调用
 // ctx.invalidateQueries()，否则宿主会在每条回复到达时刷新页面；
 // 页面靠轮询拿回复，多条气泡逐条轮询到、逐条播放。
 import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
-import { asc, desc, eq, isNotNull, ne } from "drizzle-orm";
+import { privileged } from "@space/privileged";
+import { asc, desc, eq, inArray, isNotNull, ne } from "drizzle-orm";
 import type { BatchItem } from "drizzle-orm/batch";
 import { fillTemplate, pack } from "./pack";
 import * as schema from "./schema";
@@ -43,6 +48,8 @@ const segmentSchema = z.object({ emotion: z.string(), text: z.string() });
 const bubbleSchema = z.object({
   seq: z.number(),
   moreComing: z.boolean(),
+  /** 带 <我在听> 标记的短应答为 true；标记已从文字里摘掉。 */
+  listening: z.boolean().optional(),
   segments: z.array(segmentSchema),
 });
 const turnSchema = z.object({
@@ -205,6 +212,41 @@ function normalize(segments: { emotion: string; text: string }[]): Segment[] {
     .filter((s) => s.text.length > 0) as Segment[];
 }
 
+/**
+ * <我在听> 标记：她判断对方还没说完、想继续听时在简短应答里
+ * 带的标记。落存时从文字里摘掉（页面和历史都不显示标记，
+ * 语音也不念），只在气泡上记 listening，页面据此知道用户那
+ * 几行还没被正式响应。标记单独成一句时那句整句去掉。
+ */
+const LISTENING_MARKER = /<\s*我在听\s*>/g;
+
+function normalizeReply(segments: { emotion: string; text: string }[]): {
+  segments: Segment[];
+  listening: boolean;
+} {
+  let listening = false;
+  const cleaned = segments.map((s) => {
+    if (LISTENING_MARKER.test(s.text)) listening = true;
+    LISTENING_MARKER.lastIndex = 0;
+    return { emotion: s.emotion, text: s.text.replace(LISTENING_MARKER, "").trim() };
+  });
+  return { segments: normalize(cleaned), listening };
+}
+
+/**
+ * 一条记忆/近况是不是逐字引用了被删的那轮：原文里出现用户某
+ * 一段或她某一句的完整文字（至少 4 字，免得常用短词误伤），
+ * 或它本身整段出现在被删原文里。源自那轮的记忆有 turnId 直接
+ * 对应；旧记忆没有来源记录，靠逐字引用清理，不凭语义猜。
+ */
+function referencesDeleted(text: string, needles: string[], haystack: string): boolean {
+  const compact = (value: string) => value.replace(/\s+/g, "");
+  const body = compact(text);
+  if (!body) return false;
+  if (needles.some((needle) => needle.length >= 4 && body.includes(compact(needle)))) return true;
+  return body.length >= 8 && compact(haystack).includes(body);
+}
+
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -235,10 +277,24 @@ async function loadArchive(ctx: Ctx) {
 
 /** 一份近况最多带几件，同步和提示都按这个上限。 */
 const SHARED_LIMIT = 12;
-/** 同步请求发出后多久内算「正在更新」；超过就当这次没成，可以重试。 */
-const SHARED_SYNC_WINDOW = 15 * 60_000;
-/** 正在更新时多久内不重复派任务（连点、定时和手动撞上时）。 */
-const SHARED_SYNC_DEDUPE = 3 * 60_000;
+/**
+ * 同步请求发出后多久内算「正在更新」；超过就当这次没成，可以重试。
+ * 一趟同步实测约 16 分钟，窗口要盖住它（旧的 15 分钟盖不住，理论
+ * 上能叠派第二趟），又要短于半小时的同步节奏。
+ */
+const SHARED_SYNC_WINDOW = 25 * 60_000;
+/**
+ * 新鲜度门：上一趟同步派发后这么久内、且已经落地，非强制刷新不
+ * 再派 agent（定时、调度脚本直送和手动撞上时只跑一趟）。按派发
+ * 时刻算而不是落地时刻：半小时节奏下下一趟派发时上一趟已是
+ * 30 分钟前，不会被门挡掉变成一小时一趟。手动触发带 force 越过。
+ */
+const SHARED_SYNC_FRESH = 25 * 60_000;
+/**
+ * 调度脚本直送（没走 refresh 派发）刚落地这么久内，非强制刷新也
+ * 不派 agent——内容刚更新过，再派一趟只是重复提炼。
+ */
+const SHARED_SYNC_DIRECT_FRESH = 10 * 60_000;
 
 type SharedRow = typeof schema.sharedMemories.$inferSelect;
 
@@ -257,6 +313,8 @@ const sharedStatusSchema = z.object({
   backgroundSyncedAt: z.string().nullable(),
   backgroundSections: z.array(z.string()),
   backgroundChars: z.number(),
+  /** 背景文件全文的 SHA-256（十六进制）；调度脚本拼好文件先比哈希，一样就不必整份送进来。还没同步过为 null。 */
+  backgroundHash: z.string().nullable(),
   /** 常驻精简核心与背景目录索引的字数（双系统聊天，同步时预生成）；还没有为 0。 */
   backgroundCoreChars: z.number(),
   backgroundIndexChars: z.number(),
@@ -294,9 +352,11 @@ async function saveSetting(ctx: Ctx, key: string, value: string) {
  * 背景文件存 settings：background_file 是同步拼好的单独一份
  * Markdown 文件原文（长期记忆全文、对齐总结、性格/身份设定、
  * 角色档案、工作规矩、共识、专题笔记、目标清单都在这一份里），
- * background_file_synced_at 是上次同步时刻。空间只存这一份、整份
- * 进开场/聊天上下文，不认识里面有哪些节——以后加材料改同步多拼
- * 一节即可，这里不用改；同一份文件独立运行也成立。
+ * background_file_synced_at 是上次内容变化落存的时刻，
+ * background_file_hash 是全文 SHA-256（相同内容短路、调度脚本
+ * 预比）。空间只存这一份，不认识里面有哪些节——以后加材料改
+ * 同步多拼一节即可，这里不用改；同一份文件独立运行也成立。
+ * 聊天常驻精简核心加目录索引，整份只供 fetchBackground 取段。
  *
  * 每节前面有一行节标记 <!-- section: 标题 -->（原文自己带标题
  * 层级，靠标记分节）：面板用它列节名，落地时用它兜底保住长期
@@ -371,6 +431,54 @@ function archiveHash(archiveText: string): string {
   return String(hash >>> 0);
 }
 
+/**
+ * 背景文件全文的 SHA-256（UTF-8，十六进制小写），存
+ * background_file_hash：送进来的内容和存着的一样就短路，不整份
+ * 重写、不动同步时刻；调度脚本也能先比哈希、一样就不送。运行
+ * 环境没有 crypto.subtle 时退回双路 djb 指纹（只影响脚本预比，
+ * 服务端短路还另有全文比对兜底）。
+ */
+async function backgroundHash(text: string): Promise<string> {
+  try {
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+    return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+  } catch {
+    let a = 5381;
+    let b = 52711;
+    for (let i = 0; i < text.length; i++) {
+      const code = text.charCodeAt(i);
+      a = ((a << 5) + a + code) | 0;
+      b = ((b << 5) + b) ^ code;
+    }
+    return `djb-${(a >>> 0).toString(16)}-${(b >>> 0).toString(16)}-${text.length}`;
+  }
+}
+
+/**
+ * 把 base64 入参解回 UTF-8 文本：调度脚本拼好的背景文件以文件
+ * 引用送进来，运行时转成 base64 字符串，服务端解码后走和纯文本
+ * 入参完全相同的落存逻辑——模型不必把整份文件逐字生成进参数。
+ * 不是合法 base64 或解出来不是 UTF-8 时抛错，不落半份。
+ */
+function decodeBase64Text(value: string): string {
+  const compact = value.replace(/^data:[^,]*;base64,/, "").replace(/\s+/g, "");
+  if (!compact || compact.length % 4 === 1 || !/^[A-Za-z0-9+/]+={0,2}$/.test(compact)) {
+    throw new Error("textBase64 不是有效的 base64");
+  }
+  let binary: string;
+  try {
+    binary = atob(compact);
+  } catch {
+    throw new Error("textBase64 不是有效的 base64");
+  }
+  const bytes = Uint8Array.from(binary, (ch) => ch.charCodeAt(0));
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    throw new Error("textBase64 解出来不是 UTF-8 文本");
+  }
+}
+
 /** 取出某一节的整段（含节标记与标题）；没有这一节时为 null。 */
 function extractSection(text: string, title: string): string | null {
   const markers = [...text.matchAll(SECTION_MARKER)];
@@ -443,27 +551,61 @@ async function loadBackground(ctx: Ctx): Promise<Background> {
 }
 
 /**
- * 背景文件整份落存，并清掉旧形态的键——从此只有这一份。双系统
- * 聊天的核心与索引同批落存：同步 agent 送来的优先；没送索引就
- * 按节标记派生；没送核心（旧通道）就清掉旧核心，聊天回落全
- * 档案加近况，直到下一次完整同步带核心进来。
+ * 背景文件整份落存，并清掉旧形态的键——从此只有这一份。内容和
+ * 存着的一模一样（全文比对加哈希）就短路：不整份重写、不动
+ * 同步时刻，返回 changed 为 false，调度脚本每半小时拼一遍送
+ * 进来也没代价。
+ *
+ * 双系统聊天的核心与索引同批落存：送来的优先；没送核心就保留
+ * 旧核心（调度脚本直送背景时不带核心，核心是身份语气与共识
+ * 要点、变得慢，档案改过有指纹守卫失效，不必每趟重生成，更
+ * 不能一送背景就把核心清掉让聊天回落全档案）；没送索引时，
+ * 节名没变就保留旧索引（带何时调取的说明），节变了才按节
+ * 标记派生一份对得上新节的。
  */
 async function saveBackground(
   ctx: Ctx,
   text: string,
   opts?: { core?: string | null; index?: string | null; coreArchiveHash?: string },
-) {
-  const now = String(Date.now());
+): Promise<{ changed: boolean; hash: string; coreChars: number; indexChars: number }> {
   const db = ctx.db<typeof schema>();
   const upsert = (key: string, value: string) =>
     db
       .insert(schema.settings)
       .values({ key, value })
       .onConflictDoUpdate({ target: schema.settings.key, set: { value } });
-  const index = opts?.index?.trim() ? opts.index.trim() : deriveIndex(text);
+  const [storedFile, storedHash, storedCore, storedCoreHash, storedIndex] = await Promise.all([
+    loadSetting(ctx, "background_file"),
+    loadSetting(ctx, "background_file_hash"),
+    loadSetting(ctx, "background_core"),
+    loadSetting(ctx, "background_core_archive_hash"),
+    loadSetting(ctx, "background_index"),
+  ]);
+  const hash = await backgroundHash(text);
+  const core = opts?.core?.trim() ? opts.core.trim() : null;
+  const sameSections =
+    JSON.stringify(backgroundSections(text)) ===
+    JSON.stringify(storedFile ? backgroundSections(storedFile) : []);
+  const index = opts?.index?.trim()
+    ? opts.index.trim()
+    : storedIndex?.trim() && sameSections
+      ? storedIndex.trim()
+      : deriveIndex(text);
+  const effectiveCore = core ?? (storedCore?.trim() ? storedCore.trim() : null);
+  const textChanged = storedFile !== text;
+  const coreChanged =
+    core !== null && (core !== (storedCore?.trim() ?? null) || (opts?.coreArchiveHash ?? "") !== (storedCoreHash ?? ""));
+  const indexChanged = index !== (storedIndex?.trim() ?? "");
+  if (!textChanged && !coreChanged && !indexChanged) {
+    // 内容没变，只在哈希还没存过时补存一次（存量背景第一次走新路）。
+    if (storedHash !== hash) await saveSetting(ctx, "background_file_hash", hash);
+    return { changed: false, hash, coreChars: effectiveCore?.length ?? 0, indexChars: index.length };
+  }
+  const now = String(Date.now());
   const statements: BatchItem<"sqlite">[] = [
     upsert("background_file", text),
     upsert("background_file_synced_at", now),
+    upsert("background_file_hash", hash),
     db.delete(schema.settings).where(eq(schema.settings.key, "sync_bundle")),
     db.delete(schema.settings).where(eq(schema.settings.key, "sync_bundle_synced_at")),
     db.delete(schema.settings).where(eq(schema.settings.key, "memory_file")),
@@ -471,15 +613,13 @@ async function saveBackground(
   ];
   if (index) statements.push(upsert("background_index", index));
   else statements.push(db.delete(schema.settings).where(eq(schema.settings.key, "background_index")));
-  if (opts?.core?.trim()) {
-    statements.push(upsert("background_core", opts.core.trim()));
-    statements.push(upsert("background_core_archive_hash", opts.coreArchiveHash ?? ""));
-  } else {
-    statements.push(db.delete(schema.settings).where(eq(schema.settings.key, "background_core")));
-    statements.push(db.delete(schema.settings).where(eq(schema.settings.key, "background_core_archive_hash")));
+  if (core) {
+    statements.push(upsert("background_core", core));
+    statements.push(upsert("background_core_archive_hash", opts?.coreArchiveHash ?? ""));
   }
   const [first, ...rest] = statements;
   if (first) await db.batch([first, ...rest]);
+  return { changed: true, hash, coreChars: effectiveCore?.length ?? 0, indexChars: index.length };
 }
 
 /**
@@ -537,8 +677,112 @@ async function sharedStatus(ctx: Ctx) {
     backgroundSyncedAt: background.text && background.syncedAt ? new Date(background.syncedAt).toISOString() : null,
     backgroundSections: background.text ? backgroundSections(background.text) : [],
     backgroundChars: background.text?.length ?? 0,
+    // 存量背景还没有哈希键时现算，调度脚本第一趟就能预比。
+    backgroundHash: background.text
+      ? ((await loadSetting(ctx, "background_file_hash")) ?? (await backgroundHash(background.text)))
+      : null,
     backgroundCoreChars: (await loadSetting(ctx, "background_core"))?.length ?? 0,
     backgroundIndexChars: (await loadSetting(ctx, "background_index"))?.length ?? 0,
+  };
+}
+
+/**
+ * 声音偏好存 settings：sound_enabled 为 "1"/"0"，没存过为 null，
+ * 页面用本地记录或默认开，并把选择存回来——下次进入默认上次的
+ * 选择，换设备也一样。
+ */
+async function loadSoundEnabled(ctx: Ctx): Promise<boolean | null> {
+  const value = await loadSetting(ctx, "sound_enabled");
+  return value === null ? null : value === "1";
+}
+
+/** 一句语音的缓存指纹：音色+语言+文本，换音色自然不串缓存。 */
+async function voiceHash(voice: { id: string; language: string }, text: string): Promise<string> {
+  const digest = await crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(`${voice.id}\n${voice.language}\n${text}`),
+  );
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+/**
+ * 只合成角色真说过的话：文本必须出现在最近的回复/开场句子里
+ * （或档案开场白、兜底句），不把这个动作变成通用朗读器。
+ */
+async function knownSpeechTexts(ctx: Ctx): Promise<Set<string>> {
+  const db = ctx.db<typeof schema>();
+  const [turnRows, openingRows, { sections }] = await Promise.all([
+    db.select().from(schema.turns).orderBy(desc(schema.turns.id)).limit(160),
+    db.select().from(schema.openings).orderBy(desc(schema.openings.id)).limit(40),
+    loadArchive(ctx),
+  ]);
+  const texts = new Set<string>([pack.fallbackGreeting, archiveGreeting(sections)]);
+  for (const row of [...turnRows, ...openingRows]) {
+    for (const seg of parseSegments(row.segments) ?? []) texts.add(seg.text);
+  }
+  return texts;
+}
+
+/**
+ * 这段文本是不是角色真说过的话：整句命中，或是某句按标点切出的
+ * 一片（页面长句分片合成，片是原句的子串）。太短的碎片不认，
+ * 免得拼出通用朗读器。
+ */
+function isKnownSpeech(known: Set<string>, text: string): boolean {
+  if (known.has(text)) return true;
+  if (text.length < 4) return false;
+  for (const sentence of known) if (sentence.includes(text)) return true;
+  return false;
+}
+
+type SpeechClip = {
+  url: string | null;
+  /** 是否命中缓存（没真合成）。 */
+  cached: boolean;
+  /** 真合成（特权通道）花了多久；命中缓存为 0。语音耗时打点用。 */
+  synthMs: number;
+  /** 这一片在服务端总共花了多久（查缓存+合成+存）。 */
+  totalMs: number;
+};
+
+/** 一片的语音地址：缓存有就直接给，没有就合成、存 blobs、记缓存。 */
+async function speechUrl(ctx: Ctx, text: string): Promise<SpeechClip> {
+  const startedAt = Date.now();
+  const voice = pack.voice;
+  if (!voice) return { url: null, cached: false, synthMs: 0, totalMs: 0 };
+  const db = ctx.db<typeof schema>();
+  const hash = await voiceHash(voice, text);
+  const [cached] = await db
+    .select()
+    .from(schema.voiceCache)
+    .where(eq(schema.voiceCache.textHash, hash))
+    .limit(1);
+  if (cached)
+    return {
+      url: await ctx.blobs.getUrl(cached.blobKey),
+      cached: true,
+      synthMs: 0,
+      totalMs: Date.now() - startedAt,
+    };
+  const synthStartedAt = Date.now();
+  const { audioBase64, contentType } = await ctx.executePrivileged(privileged.synthesizeSpeech, {
+    text,
+    voiceId: voice.id,
+    language: voice.language,
+  });
+  const synthMs = Date.now() - synthStartedAt;
+  const bytes = Uint8Array.from(atob(audioBase64), (ch) => ch.charCodeAt(0));
+  const blobKey = `voice/${hash}.mp3`;
+  await ctx.blobs.put(blobKey, bytes, { contentType });
+  await db
+    .insert(schema.voiceCache)
+    .values({ textHash: hash, text, blobKey, createdAt: new Date() })
+    .onConflictDoNothing();
+  return {
+    url: await ctx.blobs.getUrl(blobKey),
+    cached: false,
+    synthMs,
+    totalMs: Date.now() - startedAt,
   };
 }
 
@@ -550,6 +794,8 @@ export const Actions = {
       turns: z.array(turnSchema),
       character: z.object({ name: z.string(), greeting: z.string() }),
       latestOpening: openingSchema.nullable(),
+      /** 上次的声音选择；还没选过为 null，页面用本地记录或默认开。 */
+      soundEnabled: z.boolean().nullable(),
     }),
     async handler(ctx) {
       const db = ctx.db<typeof schema>();
@@ -561,14 +807,25 @@ export const Actions = {
         turns: rows.reverse().map(toTurn),
         character: { name: archiveName(sections), greeting: archiveGreeting(sections) },
         latestOpening: latestOpening ? toOpening(latestOpening) : null,
+        soundEnabled: await loadSoundEnabled(ctx),
       };
     },
   }),
 
   talk: defineAction({
-    description: `保存用户对${character.name}说的话，并请 Muse 的 agent 以${character.name}的身份回复；文字回复通过 saveReply 送回。`,
+    description: `保存用户对${character.name}说的话，并请 Muse 的 agent 以${character.name}的身份回复；文字回复通过 saveReply 送回。连续对话：第一段立刻派（dispatchKind 为 first，texts 是这一轮到目前为止的全部段落，text 为第一段）；她响应播放时把原请求与积压合并重发（merge，带 turnId 与她已说出口的 priorResponses，同一轮记录更新、气泡编号从 seqStart 接着排）；短应答播完用户没再输入时发 stopped（用户停下来了）。每次派发提示都带「如果用户的句子不全，可能话还没说完。如果你认为他还没说完想继续听，可以简短应答并带<我在听>标记」，由她自己判断。`,
     request: z.object({
       text: z.string().trim().min(1).max(500),
+      texts: z.array(z.string().trim().min(1).max(500)).min(1).max(32).optional(),
+      /** 连续对话同一轮的记录 id；合并重发/停下来了时带上，更新同一轮而不是新记一轮。 */
+      turnId: z.number().int().optional(),
+      dispatchKind: z.enum(["first", "merge", "stopped"]).optional(),
+      /** 她这一轮已经说出口的应答（短应答在内），合并重发时带上，承接不重复。 */
+      priorResponses: z.array(z.string().max(2000)).max(16).optional(),
+      /** 这次响应气泡的起始编号（一轮里接着之前的应答排）。 */
+      seqStart: z.number().int().min(1).max(60).optional(),
+      /** 已经发过一次「用户停下来了」她还带标记应答，这次请她正式回复。 */
+      stoppedAgain: z.boolean().optional(),
       hour: localTimeFields.hour.optional(),
       minute: localTimeFields.minute.optional(),
       year: localTimeFields.year,
@@ -580,13 +837,34 @@ export const Actions = {
     response: z.object({ turn: turnSchema }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
-      const history = await db.select().from(schema.turns).orderBy(desc(schema.turns.createdAt), desc(schema.turns.id)).limit(HISTORY_TURNS);
+      const allHistory = await db.select().from(schema.turns).orderBy(desc(schema.turns.createdAt), desc(schema.turns.id)).limit(HISTORY_TURNS + 1);
       const memories = await db.select().from(schema.memories).orderBy(asc(schema.memories.id)).limit(MEMORY_LIMIT);
-      const [row] = await db
-        .insert(schema.turns)
-        .values({ userText: args.text, createdAt: new Date() })
-        .returning();
+      const texts = args.texts?.length ? args.texts : [args.text];
+      const dispatchKind = args.dispatchKind ?? "first";
+      // 连续对话同一轮：合并重发/停下来了更新同一条记录（用户
+      // 段落累积、她的短应答与正式回复都在这一轮里），历史上下文
+      // 不重复带这一轮本身——这次的话和她已说出口的应答在提示的
+      // 「这次对方说的话」里完整呈现。这一轮已被删掉就不再派。
+      let row: TurnRow | undefined;
+      if (args.turnId !== undefined && dispatchKind !== "first") {
+        const [existing] = await db.select().from(schema.turns).where(eq(schema.turns.id, args.turnId)).limit(1);
+        if (!existing || existing.kind === "opening") throw new Error("这一轮已经不在了");
+        const [updated] = await db
+          .update(schema.turns)
+          .set({ userText: texts.join("\n"), error: null })
+          .where(eq(schema.turns.id, existing.id))
+          .returning();
+        row = updated ?? existing;
+      } else {
+        const [inserted] = await db
+          .insert(schema.turns)
+          .values({ userText: texts.join("\n"), createdAt: new Date() })
+          .returning();
+        row = inserted;
+      }
       if (!row) throw new Error("这句话没能保存下来");
+      const turnRow = row;
+      const history = allHistory.filter((t) => t.id !== turnRow.id).slice(0, HISTORY_TURNS);
       const { sections } = await loadArchive(ctx);
       // 开场白本身就是历史里的一轮（kind 为 opening），已经在 history
       // 里，角色记得自己开场说了什么，回复自然接得上。
@@ -605,8 +883,15 @@ export const Actions = {
       // 间隔从上一轮算：角色上一句说完（或对方上一句发出）的时刻。
       const previousAt = history[0]?.repliedAt ?? history[0]?.createdAt;
       const prompt = replyPrompt({
-        turnId: row.id,
-        userText: args.text,
+        turnId: turnRow.id,
+        userText: texts.join("\n"),
+        userTexts: texts,
+        dispatch: {
+          kind: dispatchKind,
+          priorResponses: args.priorResponses ?? [],
+          seqStart: args.seqStart ?? 1,
+          stoppedAgain: args.stoppedAgain ?? false,
+        },
         history: [...history].reverse().map((t) => ({ userText: t.userText, segments: parseSegments(t.segments) })),
         memories: memories.map((m) => m.text),
         context: await loadPromptContext(ctx, sections),
@@ -627,30 +912,31 @@ export const Actions = {
       const [updated] = await db
         .update(schema.turns)
         .set({ dispatched: dispatched ? 1 : 0, error })
-        .where(eq(schema.turns.id, row.id))
+        .where(eq(schema.turns.id, turnRow.id))
         .returning();
-      return { turn: toTurn(updated ?? row) };
+      return { turn: toTurn(updated ?? turnRow) };
     },
   }),
 
   saveReply: defineAction({
-    description: `Muse 的 agent 用这个动作送回${character.name}的文字回复，多条气泡协议：同一轮每条带 turnId 与 seq（从 1 起），后面还有补条时 moreComing 为 true、末条为 false；segments 是一句一个 { emotion, text }，emotion 取 ${EMOTIONS.join("、")} 之一，text 为简体中文。同 turnId+seq 重试去重。`,
+    description: `Muse 的 agent 用这个动作送回${character.name}的文字回复，多条气泡协议：同一轮每条带 turnId 与 seq（一轮连说里短应答与正式回复接着编号，起始 seq 见派发提示），后面还有补条时 moreComing 为 true、末条为 false；segments 是一句一个 { emotion, text }，emotion 取 ${EMOTIONS.join("、")} 之一，text 为简体中文。简短应答带 <我在听> 标记时把标记写在句子里，服务端摘掉标记、只记在听标志，文字与语音都不带标记。同 turnId+seq 重试去重。`,
     request: z.object({
       turnId: z.number().int(),
-      seq: z.number().int().min(1).max(6).default(1),
+      seq: z.number().int().min(1).max(60).default(1),
       moreComing: z.boolean().default(false),
       segments: z.array(segmentSchema).min(1).max(8),
     }),
     response: z.object({ ok: z.boolean(), seq: z.number(), moreComing: z.boolean(), bubbles: z.number() }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
-      const segments = normalize(args.segments);
+      const { segments, listening } = normalizeReply(args.segments);
       if (segments.length === 0) throw new Error("segments 里没有句子");
       const [turn] = await db.select().from(schema.turns).where(eq(schema.turns.id, args.turnId)).limit(1);
       if (!turn) throw new Error("这一轮不存在");
       const bubbles = mergeBubble(turn.bubbles, turn.segments, {
         seq: args.seq,
         moreComing: args.moreComing,
+        ...(listening ? { listening: true } : {}),
         segments,
       });
       const moreComing = bubbles.at(-1)?.moreComing ?? false;
@@ -798,7 +1084,8 @@ export const Actions = {
     response: z.object({ ok: z.boolean(), seq: z.number(), moreComing: z.boolean(), bubbles: z.number() }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
-      const segments = normalize(args.segments);
+      // 开场不带在听标记；万一带了也摘掉，不显示、不念。
+      const { segments } = normalizeReply(args.segments);
       if (segments.length === 0) throw new Error("segments 里没有句子");
       const [opening] = await db
         .select()
@@ -998,12 +1285,18 @@ export const Actions = {
   }),
 
   remember: defineAction({
-    description: `让${character.name}记住一件关于用户的事。Muse 的 agent 在回复时按需调用。`,
-    request: z.object({ text: z.string().trim().min(1).max(300) }),
+    description: `让${character.name}记住一件关于用户的事。Muse 的 agent 在正式回复时按需调用，带上这一轮的 turnId——用户在「聊过的话」里删掉那条文字时，源自它的记忆一并删掉。`,
+    request: z.object({
+      text: z.string().trim().min(1).max(300),
+      turnId: z.number().int().optional(),
+    }),
     response: z.object({ id: z.number() }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
-      const [row] = await db.insert(schema.memories).values({ text: args.text, createdAt: new Date() }).returning();
+      const [row] = await db
+        .insert(schema.memories)
+        .values({ text: args.text, turnId: args.turnId ?? null, createdAt: new Date() })
+        .returning();
       return { id: row?.id ?? 0 };
     },
   }),
@@ -1044,14 +1337,36 @@ export const Actions = {
 
   refreshSharedMemory: defineAction({
     description: fillTemplate(pack.sync.refreshDescription, { name: character.name }),
-    request: z.object({}),
-    response: sharedStatusSchema.extend({ dispatched: z.boolean() }),
-    async handler(ctx) {
+    request: z.object({
+      /** 手动触发传 true，越过新鲜度门立即派；定时与调度调用不传。正在同步时 force 也不叠派。 */
+      force: z.boolean().optional(),
+    }),
+    response: sharedStatusSchema.extend({
+      dispatched: z.boolean(),
+      /** 没派的原因：syncing 是上一趟还在跑，fresh 是刚同步过；派了或派发失败为 null。 */
+      skipped: z.enum(["syncing", "fresh"]).nullable(),
+    }),
+    async handler(ctx, args) {
       const before = await sharedStatus(ctx);
-      // 刚派过任务就别叠加：定时和手动撞上、连点时都接着等这一份。
-      if (before.syncing && before.requestedAt && Date.now() - before.requestedAt < SHARED_SYNC_DEDUPE) {
-        const { requestedAt: _requestedAt, ...status } = before;
-        return { ...status, dispatched: false };
+      const { requestedAt: _requestedAt, ...status } = before;
+      // 上一趟还在跑就别叠加：定时、调度脚本和手动撞上、连点时
+      // 都接着等这一份，force 也一样——再派一趟只是双倍消耗。
+      if (before.syncing) {
+        return { ...status, dispatched: false, skipped: "syncing" as const };
+      }
+      // 新鲜度门：上一趟刚派过且已落地，或调度脚本刚直送落地，
+      // 非强制刷新不重复派 agent。手动触发带 force 越过。
+      if (!args.force) {
+        const syncedAt = before.lastSyncedAt ? Date.parse(before.lastSyncedAt) : null;
+        const justLanded =
+          before.requestedAt !== null &&
+          syncedAt !== null &&
+          syncedAt >= before.requestedAt &&
+          Date.now() - before.requestedAt < SHARED_SYNC_FRESH;
+        const directLanded = syncedAt !== null && Date.now() - syncedAt < SHARED_SYNC_DIRECT_FRESH;
+        if (justLanded || directLanded) {
+          return { ...status, dispatched: false, skipped: "fresh" as const };
+        }
       }
       await saveSetting(ctx, "shared_sync_requested_at", String(Date.now()));
       const { sections } = await loadArchive(ctx);
@@ -1071,8 +1386,8 @@ export const Actions = {
         const db = ctx.db<typeof schema>();
         await db.delete(schema.settings).where(eq(schema.settings.key, "shared_sync_requested_at"));
       }
-      const { requestedAt: _requestedAt, ...status } = await sharedStatus(ctx);
-      return { ...status, dispatched };
+      const { requestedAt: _doneAt, ...after } = await sharedStatus(ctx);
+      return { ...after, dispatched, skipped: null };
     },
   }),
 
@@ -1089,7 +1404,12 @@ export const Actions = {
         .min(1)
         .max(SHARED_LIMIT),
     }),
-    response: z.object({ ok: z.boolean(), count: z.number() }),
+    response: z.object({
+      ok: z.boolean(),
+      count: z.number(),
+      /** 快照和存着的一模一样时为 true：不重写条目，只记这次落地时刻。 */
+      unchanged: z.boolean(),
+    }),
     async handler(ctx, args) {
       // 同一 topic 只留第一条，顺序就是角色带出来时的优先顺序。
       const seen = new Set<string>();
@@ -1099,6 +1419,16 @@ export const Actions = {
         return true;
       });
       const now = new Date();
+      // 和存着的快照逐条一样就短路，不整表重写；落地时刻照记，
+      // 「正在更新」才能正常结束、新鲜度门才有依据。
+      const existing = await loadShared(ctx);
+      if (
+        existing.length === items.length &&
+        existing.every((row, i) => row.topic === items[i]?.topic && row.text === items[i]?.text)
+      ) {
+        await saveSetting(ctx, "shared_synced_at", String(now.getTime()));
+        return { ok: true, count: items.length, unchanged: true };
+      }
       const db = ctx.db<typeof schema>();
       const statements: BatchItem<"sqlite">[] = [
         db.delete(schema.sharedMemories),
@@ -1112,17 +1442,25 @@ export const Actions = {
       ];
       const [first, ...rest] = statements;
       if (first) await db.batch([first, ...rest]);
-      return { ok: true, count: items.length };
+      return { ok: true, count: items.length, unchanged: false };
     },
   }),
 
   syncBackgroundFile: defineAction({
     description: fillTemplate(pack.sync.syncBackgroundDescription, { name: character.name }),
     request: z.object({
-      text: z.string().min(1).max(600_000),
-      /** 常驻精简核心（身份语气/档案要点、共识要点），同步时预生成；没送则聊天回落全档案。 */
+      /** 背景文件全文（纯文本，兼容旧投递）；和 textBase64 至少送一个，两个都送时以 textBase64 为准。 */
+      text: z.string().min(1).max(600_000).optional(),
+      /**
+       * 背景文件全文的 base64（UTF-8）：调度脚本拼好文件后以文件
+       * 引用 { "$file": 路径 } 送进这个字段，运行时转成 base64，
+       * 服务端解码后与 text 走同一套落存/哈希短路逻辑。解码后
+       * 同样上限 600_000 字。
+       */
+      textBase64: z.string().min(1).max(3_200_000).optional(),
+      /** 常驻精简核心（身份语气/档案要点、共识要点），同步时预生成；没送则保留旧核心。 */
       core: z.string().max(30_000).optional(),
-      /** 背景目录索引（每节标题加一两句说明、何时需要调取）；没送则落库时按节标记派生。 */
+      /** 背景目录索引（每节标题加一两句说明、何时需要调取）；没送则节名没变保留旧索引、节变了按节标记派生。 */
       index: z.string().max(30_000).optional(),
     }),
     response: z.object({
@@ -1131,23 +1469,30 @@ export const Actions = {
       sections: z.array(z.string()),
       coreChars: z.number(),
       indexChars: z.number(),
+      /** 内容和存着的一模一样时为 true：已短路，没重写、没动同步时刻。 */
+      unchanged: z.boolean(),
+      /** 这份背景文件全文的 SHA-256，和 getSharedMemory 的 backgroundHash 同一算法。 */
+      hash: z.string(),
     }),
     async handler(ctx, args) {
-      if (!args.text.trim()) throw new Error("背景文件是空的");
-      const text = await withMemorySection(ctx, args.text.trim());
+      const raw = args.textBase64 !== undefined ? decodeBase64Text(args.textBase64) : args.text;
+      if (!raw?.trim()) throw new Error("背景文件是空的（text 与 textBase64 至少送一个）");
+      if (raw.length > 600_000) throw new Error("背景文件太大了");
+      const text = await withMemorySection(ctx, raw.trim());
       const { sections } = await loadArchive(ctx);
-      await saveBackground(ctx, text, {
+      const saved = await saveBackground(ctx, text, {
         core: args.core ?? null,
         index: args.index ?? null,
         coreArchiveHash: archiveHash(renderArchive(sections)),
       });
-      const index = args.index?.trim() ? args.index.trim() : deriveIndex(text);
       return {
         ok: true,
         chars: text.length,
         sections: backgroundSections(text),
-        coreChars: args.core?.trim().length ?? 0,
-        indexChars: index.length,
+        coreChars: saved.coreChars,
+        indexChars: saved.indexChars,
+        unchanged: !saved.changed,
+        hash: saved.hash,
       };
     },
   }),
@@ -1155,13 +1500,13 @@ export const Actions = {
   syncMemoryFile: defineAction({
     description: `兼容旧通道：长期记忆全文已并入背景文件，新同步请把全文拼进背景文件随 syncBackgroundFile 整份送进来；这个动作收到全文时换掉背景文件里的长期记忆全文一节，不再单独存。`,
     request: z.object({ text: z.string().min(1).max(200_000) }),
-    response: z.object({ ok: z.boolean(), chars: z.number() }),
+    response: z.object({ ok: z.boolean(), chars: z.number(), unchanged: z.boolean() }),
     async handler(ctx, args) {
       if (!args.text.trim()) throw new Error("记忆全文是空的");
       const previous = (await loadBackground(ctx)).text;
       const text = replaceSection(previous, MEMORY_SECTION, args.text);
-      await saveBackground(ctx, text);
-      return { ok: true, chars: args.text.length };
+      const saved = await saveBackground(ctx, text);
+      return { ok: true, chars: args.text.length, unchanged: !saved.changed };
     },
   }),
 
@@ -1182,7 +1527,7 @@ export const Actions = {
         .min(1)
         .max(32),
     }),
-    response: z.object({ ok: z.boolean(), files: z.number(), chars: z.number() }),
+    response: z.object({ ok: z.boolean(), files: z.number(), chars: z.number(), unchanged: z.boolean() }),
     async handler(ctx, args) {
       // 同一 key 只留第一份，顺序就是拼进文件里的顺序；空文本不拼。
       const seen = new Set<string>();
@@ -1198,8 +1543,8 @@ export const Actions = {
         ctx,
         assembleBackground(files.map((f) => ({ title: f.title, text: f.text }))),
       );
-      await saveBackground(ctx, text);
-      return { ok: true, files: files.length, chars: text.length };
+      const saved = await saveBackground(ctx, text);
+      return { ok: true, files: files.length, chars: text.length, unchanged: !saved.changed };
     },
   }),
 
@@ -1211,6 +1556,219 @@ export const Actions = {
       const db = ctx.db<typeof schema>();
       await db.delete(schema.sharedMemories).where(eq(schema.sharedMemories.id, args.id));
       return { ok: true };
+    },
+  }),
+
+  setSoundEnabled: defineAction({
+    description: "记住用户这次的声音选择（开或关），下次进入默认上次的选择。",
+    request: z.object({ enabled: z.boolean() }),
+    response: z.object({ ok: z.boolean(), enabled: z.boolean() }),
+    async handler(ctx, args) {
+      await saveSetting(ctx, "sound_enabled", args.enabled ? "1" : "0");
+      return { ok: true, enabled: args.enabled };
+    },
+  }),
+
+  warmVoice: defineAction({
+    description: `静默预热语音合成通道：合成一句极短的音并丢弃，不出声、不缓存、不记播过，让${character.name}第一次真说话时不用等冷启动。页面进入、久别回来、刚打开声音时调用；十分钟内重复调用直接跳过。`,
+    request: z.object({}),
+    response: z.object({ ok: z.boolean(), warmed: z.boolean() }),
+    privileged: [privileged.synthesizeSpeech],
+    async handler(ctx) {
+      const voice = pack.voice;
+      if (!voice) return { ok: true, warmed: false };
+      // 限频：通道刚热过就不用再热；先记时刻再合成，并发
+      // 进来的几次调用也只真合成一次。
+      const last = Number((await loadSetting(ctx, "voice_warmed_at")) ?? 0) || 0;
+      if (Date.now() - last < 10 * 60_000) return { ok: true, warmed: false };
+      await saveSetting(ctx, "voice_warmed_at", String(Date.now()));
+      try {
+        // 一句极短的音就够把特权进程与语音服务连接拉热；
+        // 音频直接丢弃，不进缓存、不给页面播放。
+        await ctx.executePrivileged(privileged.synthesizeSpeech, {
+          text: "嗯。",
+          voiceId: voice.id,
+          language: voice.language,
+        });
+        return { ok: true, warmed: true };
+      } catch {
+        // 预热失败不挡聊天；清掉时刻，下次进入再试。
+        await saveSetting(ctx, "voice_warmed_at", "0").catch(() => {});
+        return { ok: false, warmed: false };
+      }
+    },
+  }),
+
+  synthesizeSpeech: defineAction({
+    description: `逐片合成${character.name}说过的话的语音并缓存，返回每片的音频地址与服务端耗时（synthMs 真合成、totalMs 总耗时、cached 是否命中缓存）；合成不了或不是她说过的话为 null。页面每片单独并行调用，首片回来就先播、每句字幕等语音真正开始出声才出现，不等整条合成完。`,
+    request: z.object({
+      texts: z.array(z.string().trim().min(1).max(300)).min(1).max(8),
+    }),
+    response: z.object({
+      clips: z.array(
+        z.object({
+          text: z.string(),
+          url: z.string().nullable(),
+          cached: z.boolean(),
+          synthMs: z.number(),
+          totalMs: z.number(),
+        }),
+      ),
+      /** 核对「是不是她说过的话」花了多久，语音耗时打点用。 */
+      knownMs: z.number(),
+    }),
+    privileged: [privileged.synthesizeSpeech],
+    async handler(ctx, args) {
+      if (!pack.voice) {
+        return {
+          clips: args.texts.map((text) => ({ text, url: null, cached: false, synthMs: 0, totalMs: 0 })),
+          knownMs: 0,
+        };
+      }
+      const knownStartedAt = Date.now();
+      const known = await knownSpeechTexts(ctx);
+      const knownMs = Date.now() - knownStartedAt;
+      // 页面每片单独调用、整条同时发出，哪片先合成好哪片先
+      // 返回先播；一次调用带多片时这里也并行合成。
+      const clips = await Promise.all(
+        args.texts.map(async (text) => {
+          if (!isKnownSpeech(known, text))
+            return { text, url: null, cached: false, synthMs: 0, totalMs: 0 };
+          const clip = await speechUrl(ctx, text).catch(
+            (): SpeechClip => ({ url: null, cached: false, synthMs: 0, totalMs: 0 }),
+          );
+          return { text, ...clip };
+        }),
+      );
+      return { clips, knownMs };
+    },
+  }),
+
+  recordVoiceTiming: defineAction({
+    description: "存一份页面汇总的语音耗时打点报告（发出→回复生成→逐片合成→预加载→出声的分解），只留最近 20 份，设置面板看最近一轮慢在哪一步。",
+    request: z.object({ report: z.string().min(2).max(20_000) }),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx, args) {
+      // 只存能解析的 JSON，免得把垃圾写进设置。
+      try {
+        JSON.parse(args.report);
+      } catch {
+        return { ok: false };
+      }
+      const raw = await loadSetting(ctx, "voice_timings");
+      let reports: string[] = [];
+      try {
+        const parsed: unknown = raw ? JSON.parse(raw) : [];
+        if (Array.isArray(parsed)) reports = parsed.filter((r): r is string => typeof r === "string");
+      } catch {
+        reports = [];
+      }
+      reports = [args.report, ...reports].slice(0, 20);
+      await saveSetting(ctx, "voice_timings", JSON.stringify(reports));
+      return { ok: true };
+    },
+  }),
+
+  getVoiceTimings: defineAction({
+    description: "返回最近存下的语音耗时打点报告（最新在前），每份是 JSON 字符串，含各段耗时分解。",
+    request: z.object({}),
+    response: z.object({ reports: z.array(z.string()) }),
+    async handler(ctx) {
+      const raw = await loadSetting(ctx, "voice_timings");
+      try {
+        const parsed: unknown = raw ? JSON.parse(raw) : [];
+        return {
+          reports: Array.isArray(parsed)
+            ? parsed.filter((r): r is string => typeof r === "string")
+            : [],
+        };
+      } catch {
+        return { reports: [] };
+      }
+    },
+  }),
+
+  deleteTurn: defineAction({
+    description: `删掉「聊过的话」里的一轮：用户那条文字和${character.name}对应的回应一起删，源自这一轮记住的事、逐字引用它的近况、她的语音缓存一并清理，之后提示历史和聊天搜索都不会再带出它。`,
+    request: z.object({ turnId: z.number().int() }),
+    response: z.object({
+      ok: z.boolean(),
+      deletedMemories: z.number(),
+      deletedShared: z.number(),
+      deletedVoice: z.number(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const [turn] = await db.select().from(schema.turns).where(eq(schema.turns.id, args.turnId)).limit(1);
+      if (!turn) return { ok: false, deletedMemories: 0, deletedShared: 0, deletedVoice: 0 };
+      const replySegments = parseSegments(turn.segments) ?? [];
+      const needles = [
+        ...turn.userText.split("\n").map((line) => line.trim()).filter(Boolean),
+        ...replySegments.map((seg) => seg.text.trim()).filter(Boolean),
+      ];
+      const haystack = `${turn.userText}\n${replySegments.map((seg) => seg.text).join("")}`;
+      const [memoryRows, sharedRows, voiceRows, otherTurns, openingRows] = await Promise.all([
+        db.select().from(schema.memories),
+        db.select().from(schema.sharedMemories),
+        db.select().from(schema.voiceCache),
+        db.select().from(schema.turns).where(ne(schema.turns.id, turn.id)),
+        db.select().from(schema.openings),
+      ]);
+      const memoryIds = memoryRows
+        .filter((row) => row.turnId === turn.id || referencesDeleted(row.text, needles, haystack))
+        .map((row) => row.id);
+      const sharedIds = sharedRows
+        .filter((row) => referencesDeleted(row.text, needles, haystack) || needles.includes(row.topic))
+        .map((row) => row.id);
+      // 语音缓存：只删这一轮独有的句子音频；别轮也说过同一句的留着。
+      const deletedSpeech = new Set(replySegments.map((seg) => seg.text));
+      const remainingSpeech = new Set<string>();
+      for (const row of otherTurns) for (const seg of parseSegments(row.segments) ?? []) remainingSpeech.add(seg.text);
+      for (const row of openingRows) {
+        if (turn.openingId !== null && row.id === turn.openingId) continue;
+        for (const seg of parseSegments(row.segments) ?? []) remainingSpeech.add(seg.text);
+      }
+      const voiceToDelete = voiceRows.filter(
+        (row) => isKnownSpeech(deletedSpeech, row.text) && !isKnownSpeech(remainingSpeech, row.text),
+      );
+      const statements: BatchItem<"sqlite">[] = [
+        db.delete(schema.turns).where(eq(schema.turns.id, turn.id)),
+      ];
+      if (turn.openingId !== null)
+        statements.push(db.delete(schema.openings).where(eq(schema.openings.id, turn.openingId)));
+      if (memoryIds.length) statements.push(db.delete(schema.memories).where(inArray(schema.memories.id, memoryIds)));
+      if (sharedIds.length)
+        statements.push(db.delete(schema.sharedMemories).where(inArray(schema.sharedMemories.id, sharedIds)));
+      if (voiceToDelete.length)
+        statements.push(
+          db
+            .delete(schema.voiceCache)
+            .where(inArray(schema.voiceCache.textHash, voiceToDelete.map((row) => row.textHash))),
+        );
+      const [first, ...rest] = statements;
+      if (first) await db.batch([first, ...rest]);
+      await Promise.all(voiceToDelete.map((row) => ctx.blobs.delete(row.blobKey).catch(() => {})));
+      // 语音耗时报告里带这一轮编号的也清掉，不留引用。
+      const rawTimings = await loadSetting(ctx, "voice_timings");
+      if (rawTimings?.includes(`turn:${turn.id}:`)) {
+        try {
+          const parsed: unknown = JSON.parse(rawTimings);
+          if (Array.isArray(parsed)) {
+            const kept = parsed.filter(
+              (report): report is string => typeof report === "string" && !report.includes(`turn:${turn.id}:`),
+            );
+            await saveSetting(ctx, "voice_timings", JSON.stringify(kept));
+          }
+        } catch {
+          // 报告读不出来就不动它。
+        }
+      }
+      return {
+        ok: true,
+        deletedMemories: memoryIds.length,
+        deletedShared: sharedIds.length,
+        deletedVoice: voiceToDelete.length,
+      };
     },
   }),
 

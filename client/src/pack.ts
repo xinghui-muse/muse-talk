@@ -11,8 +11,10 @@ export type { CharacterIdentity };
 
 /** 界面文案：凡是带角色名字/代词/场景说法的，都在角色包里。 */
 export type ClientCopy = {
-  /** 顶栏状态：说话中 / 刚开口 / 等回复 / 待机。 */
-  status: { speaking: string; opening: string; waiting: string; idle: string };
+  /** 顶栏状态：说话中 / 刚开口 / 在听连说的话 / 等回复 / 待机。 */
+  status: { speaking: string; opening: string; listening: string; waiting: string; idle: string };
+  /** 她短应答后在听、等对方接着说时输入框的占位。 */
+  composerListeningPlaceholder: string;
   /** 三个面板的入口名（也是面板标题）。 */
   panelLabels: { log: string; memory: string; settings: string };
   /** 等回复时的占位与气泡 aria，如「她在想」。 */
@@ -50,6 +52,15 @@ export type ClientCopy = {
   sceneDesc: string;
   /** 设置里清空记录的说明。 */
   clearHistoryDesc: string;
+  /** 顶栏声音键的 aria（开着时点按关、关着时点按开）。 */
+  soundOnLabel: string;
+  soundOffLabel: string;
+  /** 设置里声音一节的标题与说明。 */
+  soundLabel: string;
+  soundDesc: string;
+  /** 设置里声音开关的两个选项。 */
+  soundOn: string;
+  soundOff: string;
   /** 回复一直没到时的提示。 */
   replyTimeout: string;
   /** 从没说过话、开场生成失败时的兜底句（与服务端包一致）。 */
@@ -72,8 +83,9 @@ export type ClientCharacterPack = {
   copy: ClientCopy;
   /** 主题色板 CSS（时段 token、底图取景、头像裁切），皮肤样式引用它。 */
   themeCss: string;
-  /** 浏览器本地存储键（沿用旧键，换包时按角色区分）。 */
-  storageKeys: { scene: string; lastSeen: string; lastUnload: string };
+  /** 浏览器本地存储键（沿用旧键，换包时按角色区分）。outbox 是
+   *  连续对话里还没派出去的排队消息，刷新后接着排。 */
+  storageKeys: { scene: string; sound: string; voicePlayed: string; outbox: string };
   /** 主屏小组件的底色、字色、头像光圈与裁切位置。 */
   widget: { background: string; color: string; ring: string; cropPosition: string };
 };

@@ -9,7 +9,8 @@
 // 共识要点、近况提要、最近对话、时间场景）加背景目录索引，先自然
 // 接话；自判需要更多背景时，同一任务内用 fetchBackground 按需调取
 // 相关段落，核完再补一条气泡（多条气泡协议 turnId/seq/moreComing）。
-// 整份背景文件不进提示，只作按需取段的源。纯文字，没有语音。
+// 整份背景文件不进提示，只作按需取段的源。语音由页面在文字呈现
+// 时另行逐句合成朗读（见 actions 的 synthesizeSpeech），不进提示。
 import { fillTemplate, pack } from "./pack";
 
 export const EMOTIONS = [
@@ -29,8 +30,14 @@ export type Emotion = (typeof EMOTIONS)[number];
 
 export type Segment = { emotion: Emotion; text: string };
 
-/** 同一轮里的一条气泡：seq 从 1 起，moreComing 表示后面还有补条。 */
-export type Bubble = { seq: number; moreComing: boolean; segments: Segment[] };
+/**
+ * 同一轮里的一条气泡：seq 从 1 起（一轮连说里多次派发的响应
+ * 接着编号），moreComing 表示后面还有补条。listening 表示这是
+ * 带 <我在听> 标记的短应答——她判断对方还没说完、继续听；
+ * 标记在落存时已从文字里摘掉，只留这个标志，页面据此知道
+ * 用户那几行还没被正式响应、先不移除。
+ */
+export type Bubble = { seq: number; moreComing: boolean; listening?: boolean; segments: Segment[] };
 
 /** 当前角色包的身份（名字、标题、称呼、代词）。 */
 export const character = pack.identity;
@@ -152,7 +159,14 @@ function historyText(history: PastTurn[], name: string): string {
       const reply = t.segments ? t.segments.map((s) => s.text).join("") : "（没有回复）";
       // 开场轮没有用户的话，是角色先开口，只写那句。
       if (!t.userText.trim()) return `${name}先开口：${quote(reply)}`;
-      return `${character.userName}：${quote(t.userText)}\n${name}：${quote(reply)}`;
+      // 连续对话一批连说的话存成一轮、一句一行，历史里逐句还原，
+      // 她记得对方是连着说的、顺序如何。
+      const said = t.userText
+        .split("\n")
+        .filter((line) => line.trim())
+        .map((line) => `${character.userName}：${quote(line)}`)
+        .join("\n");
+      return `${said}\n${name}：${quote(reply)}`;
     })
     .join("\n");
 }
@@ -208,9 +222,15 @@ function indexSection(name: string, index: string | null): string {
 ${index.trim()}`;
 }
 
-/** 多条气泡的纪律：第一条真反应、补条自然续话。协议说法，角色无关。 */
-function bubbleDiscipline(name: string): string {
-  return `先判断这一轮要不要核背景再说准：不需要，一条气泡说完，moreComing 设 false。要核，先发第一条（seq 为 1、moreComing 设 true），再用 fetchBackground 调取，核完补第二条（seq 为 2、moreComing 设 false；极少需要第三条，seq 接着递增，末条才设 false）。第一条是${name}此刻的真反应——接话、表态、追问都行，不是「我查一下」式的占位；没核实之前，硬事实和具体数字不要说死。补条像人想起来接着说，自然续上前一条，不用任何固定开头或标记词；核完发现和第一条有出入，就明说改口，两条不装作没矛盾。同一条气泡重试时 seq 不变，服务端按 seq 去重。`;
+/**
+ * 多条气泡的纪律：第一条真反应、补条自然续话。协议说法，角色
+ * 无关。seqStart 是这次派发的响应在这一轮里的起始编号——一轮
+ * 连说里她已经应答过几次，编号就接着往下排，短应答和正式回复
+ * 都记在同一轮里。带 <我在听> 标记的简短应答一条气泡说完、
+ * 不补条；核背景补条是正式回复的事。
+ */
+function bubbleDiscipline(name: string, seqStart: number): string {
+  return `先判断这次要不要核背景再说准：不需要，一条气泡说完，moreComing 设 false。要核，先发第一条（seq 为 ${seqStart}、moreComing 设 true），再用 fetchBackground 调取，核完补第二条（seq 为 ${seqStart + 1}、moreComing 设 false；极少需要第三条，seq 接着递增，末条才设 false）。第一条是${name}此刻的真反应——接话、表态、追问都行，不是「我查一下」式的占位；没核实之前，硬事实和具体数字不要说死。补条像人想起来接着说，自然续上前一条，不用任何固定开头或标记词；核完发现和第一条有出入，就明说改口，两条不装作没矛盾。同一条气泡重试时 seq 不变，服务端按 seq 去重。如果你这次是简短应答并带 <我在听> 标记，一条气泡说完、moreComing 设 false，不要补条，也不用核背景。`;
 }
 
 function emotionsText(): string {
@@ -226,9 +246,22 @@ function archiveSection(template: string, name: string, archive: string): string
   return `## 角色档案\n${intro}\n\n${archive}`;
 }
 
+/** 这次派发在连续对话里的位置：第一段、合并重发、还是对方停下来了。 */
+export type DispatchKind = "first" | "merge" | "stopped";
+
 export function replyPrompt(args: {
   turnId: number;
   userText: string;
+  /** 这一轮连说到目前为止的全部段落（按先后顺序）；一句时与 userText 相同。 */
+  userTexts?: string[];
+  /**
+   * 连续对话的派发方式。first 是对方刚说的第一段立刻派来；
+   * merge 是她响应播放时把原请求与积压合并重发，priorResponses
+   * 是她这一轮已经说出口的应答；stopped 是短应答播完对方没再
+   * 输入、告诉她用户停下来了。seqStart 是这次响应气泡的起始
+   * 编号。缺省按 first、seq 从 1 起（旧调用）。
+   */
+  dispatch?: { kind: DispatchKind; priorResponses: string[]; seqStart: number; stoppedAgain?: boolean };
   history: PastTurn[];
   memories: string[];
   /** 常驻核心、背景目录索引与近况提要（双系统聊天）。 */
@@ -255,6 +288,32 @@ export function replyPrompt(args: {
           : "",
       })
     : pack.prompt.replySceneFallback;
+  // 连续对话：对方一段一段说，第一段立刻派来；她生成期间的
+  // 新段在页面堆积，响应开始播放时把原请求与积压合并、带上
+  // 她的响应重发；短应答播完对方没再输入，就告诉她用户停下
+  // 来了。每次派发都带同样两句，只交代处境、给一个选项，说
+  // 完没有、要不要继续听由她自己判断，不替她做决定。
+  const userTexts = args.userTexts?.length ? args.userTexts : [args.userText];
+  const dispatch = args.dispatch ?? { kind: "first" as DispatchKind, priorResponses: [], seqStart: 1 };
+  const listeningNote =
+    "如果用户的句子不全，可能话还没说完。如果你认为他还没说完想继续听，可以简短应答并带<我在听>标记。";
+  const numbered = userTexts.map((text, i) => `${i + 1}. ${quote(text)}`).join("\n");
+  const prior = dispatch.priorResponses.filter((text) => text.trim());
+  const priorText = prior.length
+    ? `\n你这一轮已经这样应过他（已经说出口了）：\n${prior.map((text) => `${name}：${quote(text)}`).join("\n")}`
+    : "";
+  let thisTurn: string;
+  if (dispatch.kind === "merge") {
+    thisTurn = `前面派给你的只是他还没说完的半句，你当时已经应过他。现在把原来的话和后来积压的话合并，这才是他完整说的话（到目前为止），按先后顺序共 ${userTexts.length} 段：\n${numbered}${priorText}\n这几段可能是一句话拆开说的，连起来理解成完整意思。已经说出口的承接不重复，只接还没被接住的；前后有矛盾、改口或补充的，以最新说的为准。\n${listeningNote}`;
+  } else if (dispatch.kind === "stopped") {
+    thisTurn = dispatch.stoppedAgain
+      ? `用户停下来了。他这一轮说的话，按先后顺序共 ${userTexts.length} 段：\n${numbered}${priorText}\n这次请正式回复他已经说的话，不要再带<我在听>标记。已经说出口的承接不重复，只接还没被接住的；前后有矛盾、改口或补充的，以最新说的为准。`
+      : `用户停下来了。他这一轮说的话，按先后顺序共 ${userTexts.length} 段：\n${numbered}${priorText}\n请正式回复他已经说的话。已经说出口的承接不重复，只接还没被接住的；前后有矛盾、改口或补充的，以最新说的为准。\n${listeningNote}`;
+  } else if (userTexts.length > 1) {
+    thisTurn = `这是对方连着说的 ${userTexts.length} 段，按先后顺序：\n${numbered}\n这几段可能是一句话拆开说的，连起来理解成完整意思。\n${listeningNote}`;
+  } else {
+    thisTurn = `${character.userName}：${quote(args.userText)}\n${listeningNote}`;
+  }
 
   return `${fillTemplate(pack.prompt.replyIntro, { title: character.title, name, scene })}
 
@@ -271,12 +330,12 @@ ${memoriesText(args.memories)}
 ${historyText(args.history, name) || "（还没有聊过）"}
 
 ## 这次对方说的话
-${character.userName}：${quote(args.userText)}
+${thisTurn}
 
 ## 要做的事
-${bubbleDiscipline(name)}
-1. ${fillTemplate(pack.prompt.replyTask, { name, turnId: String(args.turnId), emotions: emotionsText() })}
-2. 末条气泡发完之后，如果这次对方说的话里有值得长期记住的事（对方的名字、喜好、近况、计划、心情变化等），调用 remember 动作，参数 { "text": "要记住的事" }，用一句简短的中文写清。没有就什么都不做。
+${bubbleDiscipline(name, dispatch.seqStart)}
+1. ${fillTemplate(pack.prompt.replyTask, { name, turnId: String(args.turnId), seqStart: String(dispatch.seqStart), emotions: emotionsText() })}
+2. 末条气泡发完之后，如果这次是正式回复、且对方说的话里有值得长期记住的事（对方的名字、喜好、近况、计划、心情变化等），调用 remember 动作，参数 { "text": "要记住的事", "turnId": ${args.turnId} }，用一句简短的中文写清。带<我在听>标记的简短应答先不记，等正式回复时再记；没有值得记的就什么都不做。
 
 ${fillTemplate(pack.prompt.redirectLine, { name })}`;
 }

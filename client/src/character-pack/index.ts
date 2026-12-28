@@ -60,8 +60,9 @@ export const qingheClientPack: ClientCharacterPack = {
   themeCss,
   storageKeys: {
     scene: "qinghe:scene",
-    lastSeen: "qinghe:last-seen-at",
-    lastUnload: "qinghe:last-unload-at",
+    sound: "qinghe:sound-enabled",
+    voicePlayed: "qinghe:voice-played",
+    outbox: "qinghe:queued-messages",
   },
   widget: {
     background: "linear-gradient(160deg, #2e4a38, #16241a)",

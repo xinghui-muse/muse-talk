@@ -71,6 +71,7 @@ client/src/character-pack/     客户端包
 - `fallbackName` / `fallbackGreeting` — 档案姓名/开场白为空时兜底
 - `dispatchFailed` — 派任务失败时给用户看的话
 - `startOpeningDescription` / `clearHistoryDescription` — 带代词/名字的动作说明（后者占位符 `{{name}}`）
+- `voice` — 角色的嗓音：逐句朗读用的音色 id 与语言（`{ id, language }`），部署时定，不写死在空间代码里；填 `null` 表示这个角色不出声（页面只有按钮音效，声音开关照样在）。女声建议用 Mellow Saxophone（示例包即用它）。声音可开可关，选择记住、下次进入默认上次的选择；合成在服务端逐句做并缓存，只合成角色真说过的话，合成不了就只有文字、不阻塞呈现
 
 ## 客户端包字段
 
@@ -104,9 +105,9 @@ client/src/character-pack/     客户端包
 
 ### themeCss
 
-主题色板 CSS 字符串，皮肤样式引用它。必须定义三套时段 token：`.mt`（夜里）、`.mt.scene-evening`（傍晚）、`.mt.scene-day`（白天），每套含 `--text --muted --glass --solid --fill --line--accent --on-accent --bubble --on-bubble --bubble-line--bubble-sheen --bubble-shadow --shade --light--portrait-filter --base`。另可带角色取景规则：`.chat-person-backdrop` 的 `object-position`（宽屏虚化底图取景）、`.who .avatar img, .reply .face img` 的脸部裁切（`width/aspect-ratio/left/top`）。
+主题色板 CSS 字符串，皮肤样式引用它。必须定义三套时段 token：`.mt`（夜里）、`.mt.scene-evening`（傍晚）、`.mt.scene-day`（白天），每套含 `--text --muted --glass --solid --fill --line--accent --on-accent --bubble --on-bubble --bubble-line--bubble-sheen --bubble-shadow --bubble-drop --shade --light--portrait-filter --base`。另可带角色取景规则：`.chat-person-backdrop` 的 `object-position`（宽屏虚化底图取景）、`.who .avatar img, .reply .face img` 的脸部裁切（`width/aspect-ratio/left/top`）。
 
 ### storageKeys / widget
 
-- `storageKeys`：浏览器本地存储键（时段选择、上次在场、上次卸载），按角色区分，避免串话；已上线角色沿用旧键保住已存偏好。
+- `storageKeys`：浏览器本地存储键（时段选择、声音开关、语音播过名单、连续对话未说完一轮的存档），按角色区分，避免串话；已上线角色沿用旧键保住已存偏好。
 - `widget`：主屏小组件的底色、字色、头像光圈、裁切位置。

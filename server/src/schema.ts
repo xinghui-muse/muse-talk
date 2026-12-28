@@ -41,10 +41,16 @@ export const openings = sqliteTable("openings", {
   error: text("error"),
 });
 
-/** 角色记住的关于用户的事，由 agent 通过 remember 写入。 */
+/**
+ * 角色记住的关于用户的事，由 agent 通过 remember 写入。turnId
+ * 记这件事是从哪一轮对话里记住的：在「聊过的话」里删掉那条
+ * 用户文字时，源自它的记忆一并删掉，不留引用。旧记录没有
+ * turnId，删除时按原文逐字引用清理。
+ */
 export const memories = sqliteTable("memories", {
   id: integer("id").primaryKey({ autoIncrement: true }),
   text: text("text").notNull(),
+  turnId: integer("turn_id"),
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
 });
 
@@ -68,8 +74,9 @@ export const sharedMemories = sqliteTable("shared_memories", {
  * 键值存储：编辑过的角色档案（key 为 archive，值是字段 JSON）、共享
  * 近况的同步状态（shared_synced_at / shared_sync_requested_at），
  * 以及背景文件（background_file 是同步时拼成的单独一份 Markdown
- * 文件，background_file_synced_at 是上次同步时刻；空间只存这一
- * 份、整份进上下文，不认识里面有哪些节，加材料改同步即可）。
+ * 文件，background_file_synced_at 是上次内容变化落存的时刻，
+ * background_file_hash 是全文 SHA-256，相同内容送进来直接短路；
+ * 空间只存这一份，不认识里面有哪些节，加材料改同步即可）。
  * 旧键 sync_bundle / memory_file 只在还没有 background_file 时被
  * 读出来拼成一份用，下一次同步落存时清掉。双系统聊天：整份背景
  * 只作按需取段的源（fetchBackground），开场和聊天提示常驻的是
@@ -81,4 +88,17 @@ export const sharedMemories = sqliteTable("shared_memories", {
 export const settings = sqliteTable("settings", {
   key: text("key").primaryKey(),
   value: text("value").notNull(),
+});
+
+/**
+ * 逐句语音缓存：一句角色说过的话合成一次，音频存 blobs，这里记
+ * 文本指纹（音色+语言+文本的 SHA-256）到 blob 键的对应。开场、
+ * 回复、重播同一句时直接取缓存，不再合成；声音开关的偏好存
+ * settings 的 sound_enabled，下次进入默认上次的选择。
+ */
+export const voiceCache = sqliteTable("voice_cache", {
+  textHash: text("text_hash").primaryKey(),
+  text: text("text").notNull(),
+  blobKey: text("blob_key").notNull(),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
 });

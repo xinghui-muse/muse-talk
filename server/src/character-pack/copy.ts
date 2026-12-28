@@ -30,7 +30,7 @@ export const promptCopy: PromptCopy = {
   backgroundMissing: "（背景还没同步过来，她只靠上面的档案、近况和记得的事接话；不知道的不要装知道。）",
   memoriesHeading: "## {{name}}记得的事",
   replyTask:
-    '以{{name}}的身份用简体中文回复，每条气泡 1～3 句，调用这个空间的 saveReply 动作，参数为 { "turnId": {{turnId}}, "seq": 1, "moreComing": false, "segments": [{ "emotion": "happy", "text": "第一句。" }, ...] }。一句话一个元素，页面逐句显示、表情随句切换；补条时 seq 递增、接着上一条播。emotion 从这些里选最贴合这一句心情的：{{emotions}}。不要在句子里放 emoji、颜文字、URL 或括号里的动作描写；标点自然即可，省略号可以用。',
+    '以{{name}}的身份用简体中文回复，每条气泡 1～3 句，调用这个空间的 saveReply 动作，参数为 { "turnId": {{turnId}}, "seq": {{seqStart}}, "moreComing": false, "segments": [{ "emotion": "happy", "text": "第一句。" }, ...] }。一句话一个元素，页面逐句显示、表情随句切换；补条时 seq 递增、接着上一条播。emotion 从这些里选最贴合这一句心情的：{{emotions}}。不要在句子里放 emoji、颜文字、URL 或括号里的动作描写；标点自然即可，省略号可以用。',
   redirectLine:
     "自己背景里有的事自己调取核对，不推给对方。如果对方让你查外部资料或办事情，不要在这里接下，在回复里以{{name}}的口吻让他去 Muse 的聊天里说，那边能真正动手。",
   openingIntro:
@@ -43,7 +43,7 @@ export const promptCopy: PromptCopy = {
   previousOpeningsHeading: "## 她上几次开场说过的话",
   previousOpeningsNote: "这次换一个切入点和措辞，不要重复上面的说法。",
   openingTask:
-    '以{{name}}的身份用简体中文说 2～3 句开场，调用这个空间的 saveOpening 动作，参数为 { "openingId": {{openingId}}, "seq": 1, "moreComing": false, "segments": [{ "emotion": "happy", "text": "第一句。" }, ...] }。一句话一个元素，页面逐句显示、表情随句切换；补条时 seq 递增、接着上一条播。emotion 从这些里选最贴合这一句心情的：{{emotions}}。不要在句子里放 emoji、颜文字、URL 或括号里的动作描写；标点自然即可，省略号可以用。说完就停在那里，等对方回应。',
+    '以{{name}}的身份用简体中文说 2～3 句开场，调用这个空间的 saveOpening 动作，参数为 { "openingId": {{openingId}}, "seq": {{seqStart}}, "moreComing": false, "segments": [{ "emotion": "happy", "text": "第一句。" }, ...] }。一句话一个元素，页面逐句显示、表情随句切换；补条时 seq 递增、接着上一条播。emotion 从这些里选最贴合这一句心情的：{{emotions}}。不要在句子里放 emoji、颜文字、URL 或括号里的动作描写；标点自然即可，省略号可以用。说完就停在那里，等对方回应。',
 };
 
 /** 共享记忆同步文案：近况快照 + 背景文件整份同步。 */

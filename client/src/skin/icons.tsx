@@ -14,6 +14,9 @@ export const ICONS = {
   settings: icon(<path d="M4 8h9M17 8h3M4 16h3M11 16h9M15 5.8v4.4M9 13.8v4.4" />),
   close: icon(<path d="M7 7l10 10M17 7 7 17" />),
   send: icon(<path d="M12 19V6M6.5 11 12 5.5 17.5 11" />),
+  mic: icon(<path d="M9 5a3 3 0 0 1 6 0v6a3 3 0 0 1-6 0V5ZM5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21" />),
   stop: icon(<rect x="5.5" y="5.5" width="13" height="13" rx="3" />, true),
   play: icon(<path d="M8 6.2v11.6a.8.8 0 0 0 1.2.7l9.2-5.8a.8.8 0 0 0 0-1.4L9.2 5.5a.8.8 0 0 0-1.2.7Z" />, true),
+  soundOn: icon(<path d="M4 9.5v5h3.5L12 18.5v-13L7.5 9.5H4ZM15 9.2a4 4 0 0 1 0 5.6M17.5 6.8a7.4 7.4 0 0 1 0 10.4" />),
+  soundOff: icon(<path d="M4 9.5v5h3.5L12 18.5v-13L7.5 9.5H4ZM15.5 9.5l5 5M20.5 9.5l-5 5" />),
 };

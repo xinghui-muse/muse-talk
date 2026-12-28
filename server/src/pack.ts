@@ -118,6 +118,12 @@ export type ServerCharacterPack = {
   startOpeningDescription: string;
   /** clearHistory 动作说明（带代词与名字）。 */
   clearHistoryDescription: string;
+  /**
+   * 角色的嗓音：逐句朗读用的音色 id 与语言。null 表示这个角色
+   * 不出声（页面只有按钮音效，开关照样在）。音色是部署时定的
+   * （如 Muse 本人的嗓音），不写死在空间代码里。
+   */
+  voice: { id: string; language: string } | null;
 };
 
 /** 把模板里的 {{key}} 换成 vars[key]；没给的占位符原样保留。 */

@@ -7,12 +7,13 @@
 import { useCallback, useEffect, useState } from "react";
 import { ChatPerson } from "../chat/ChatPerson";
 import { faceOf, pack } from "../pack";
+import { sound } from "../core/sound";
 import { EMOTIONS, talk, useTalk, type Mood } from "../core/talk";
 import { Composer } from "./Composer";
 import { ICONS } from "./icons";
 import { LogPanel, MemoryPanel, SettingsPanel } from "./panels";
 import { useScene } from "./scene";
-import { Stage } from "./Stage";
+import { Stage, type BubblePhase } from "./Stage";
 import { CSS } from "./style";
 
 const PANELS = [
@@ -23,8 +24,9 @@ const PANELS = [
 
 type PanelName = (typeof PANELS)[number]["name"];
 
-function statusOf(state: { mood: Mood; waitingFor: string | null }): string {
+function statusOf(state: { mood: Mood; waitingFor: string | null; listening: boolean }): string {
   if (state.mood === "speaking") return pack.copy.status.speaking;
+  if (state.listening) return pack.copy.status.listening;
   if (state.waitingFor === "opening") return pack.copy.status.opening;
   if (state.mood === "waiting") return pack.copy.status.waiting;
   return pack.copy.status.idle;
@@ -42,13 +44,35 @@ export function Skin() {
     void talk.load();
   }, []);
 
-  // 等角色回复时，你刚说的话先以点缀色气泡留在槽里。
-  const asked = state.turns.at(-1);
-  const pendingText =
-    state.waitingFor === "reply" && asked && !asked.segments ? asked.userText : null;
+  // 按钮音效：所有按钮点按一声轻响（发送是上行两声，data-blip
+  // 标明）；静音键自己不出声，开声音时由 sound 给确认音。
+  useEffect(() => {
+    const onClick = (event: MouseEvent) => {
+      const button = (event.target as HTMLElement).closest("button");
+      if (!button || button.disabled) return;
+      const kind = button.dataset.blip;
+      if (kind === "none") return;
+      sound.blip(kind === "send" ? "send" : "click");
+    };
+    document.addEventListener("click", onClick);
+    return () => document.removeEventListener("click", onClick);
+  }, []);
+
+  // 气泡渐隐的阶段：说话/等待/语音还没播完时全亮（active，
+  // 停留计时不起算），说完停留（holding，气泡停满 5 秒再
+  // 2 秒渐隐，Stage 计时），表情转平静（resting），走完后
+  // 平静（calm，点舞台可唤回重读）。
+  const bubblePhase: BubblePhase =
+    state.mood !== "idle" || state.waitingFor !== null || state.voiceActive
+      ? "active"
+      : state.resting
+        ? "resting"
+        : state.rested && !state.voiceActive
+          ? "calm"
+          : "holding";
 
   return (
-    <div className={`mt scene-${scene} ${panel ? "has-panel" : ""}`} lang="zh-CN">
+    <div className={`mt scene-${scene}`} lang="zh-CN">
       <style>{CSS}</style>
       <ChatPerson
         emotion={state.emotion}
@@ -76,6 +100,15 @@ export function Skin() {
           </div>
         </div>
         <nav>
+          <button
+            className="round glass"
+            aria-label={state.soundEnabled ? pack.copy.soundOnLabel : pack.copy.soundOffLabel}
+            aria-pressed={state.soundEnabled}
+            data-blip="none"
+            onClick={() => talk.setSoundEnabled(!state.soundEnabled)}
+          >
+            {state.soundEnabled ? ICONS.soundOn : ICONS.soundOff}
+          </button>
           {PANELS.map(({ name, label }) => (
             <button
               key={name}
@@ -96,8 +129,9 @@ export function Skin() {
         name={state.characterName}
         loaded={state.loaded}
         waitingFor={state.waitingFor}
-        pendingText={pendingText}
+        userBubbles={state.userBubbles}
         notice={state.notice}
+        phase={bubblePhase}
       />
       <Composer state={state} />
 
