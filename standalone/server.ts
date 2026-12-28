@@ -1,11 +1,13 @@
 // 独立运行服务端：空间代码（server/src/actions.ts）原样运行，
-// 平台接缝在这里组装——存储 bun:sqlite + drizzle 迁移、模型走
+// 平台接缝在这里组装——存储 node:sqlite + drizzle 迁移、模型走
 // LLM 环境变量、agent 走工具循环、背景文件走 BACKGROUND_FILE、
 // 定时同步用本地定时器。空间里这些由平台提供，接口形状一致。
 
-import { Database } from "bun:sqlite";
-import { drizzle } from "drizzle-orm/bun-sqlite";
+import { drizzle } from "drizzle-orm/sqlite-proxy";
 import { existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { extname } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Actions } from "../server/src/actions";
@@ -14,10 +16,13 @@ import { spawnTask } from "./agent";
 import { llmConfigured } from "./llm";
 import type { Ctx } from "./space-sdk/index";
 
-const root = join(dirname(fileURLToPath(import.meta.url)), "..");
+const root = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
+// Node 不自动读 .env（Bun 会），这里显式加载仓库根的 .env。
+const envFile = join(root, ".env");
+if (existsSync(envFile)) process.loadEnvFile(envFile);
 const dataDir = process.env.DATA_DIR || join(root, "data");
 mkdirSync(dataDir, { recursive: true });
-const sqlite = new Database(join(dataDir, "muse-talk.db"), { create: true });
+const sqlite = new DatabaseSync(join(dataDir, "muse-talk.db"));
 sqlite.exec("PRAGMA journal_mode=WAL;");
 
 // drizzle 迁移按序执行，已执行的记在 _migrations，重复启动不重跑。
@@ -25,7 +30,7 @@ sqlite.exec(
   "CREATE TABLE IF NOT EXISTS _migrations (name TEXT PRIMARY KEY, applied_at INTEGER NOT NULL)",
 );
 const applied = new Set(
-  (sqlite.query("SELECT name FROM _migrations").all() as Array<{ name: string }>).map(
+  (sqlite.prepare("SELECT name FROM _migrations").all() as Array<{ name: string }>).map(
     (r) => r.name,
   ),
 );
@@ -34,33 +39,56 @@ for (const file of readdirSync(join(root, "drizzle"))
   .sort()) {
   if (applied.has(file)) continue;
   const sql = readFileSync(join(root, "drizzle", file), "utf8");
-  sqlite.transaction(() => {
+  sqlite.exec("BEGIN");
+  try {
     for (const stmt of sql.split("--> statement-breakpoint")) {
       const trimmed = stmt.trim();
       if (trimmed) sqlite.exec(trimmed);
     }
     sqlite
-      .query("INSERT INTO _migrations (name, applied_at) VALUES (?, ?)")
+      .prepare("INSERT INTO _migrations (name, applied_at) VALUES (?, ?)")
       .run(file, Date.now());
-  })();
+    sqlite.exec("COMMIT");
+  } catch (err) {
+    sqlite.exec("ROLLBACK");
+    throw err;
+  }
 }
 
-const dbBase = drizzle(sqlite, { schema });
-// 空间版 db 有 batch（一批语句一起落）；bun:sqlite 的 drizzle 没有，
-// 兼容层补上：顺序逐条执行，形状与空间版一致。
-const db = new Proxy(dbBase, {
-  get(target, prop, receiver) {
-    if (prop === "batch") {
-      return async (statements: Array<PromiseLike<unknown>>) => {
-        const results: unknown[] = [];
-        for (const stmt of statements) results.push(await stmt);
-        return results;
-      };
+// drizzle 的 sqlite-proxy 驱动接 node:sqlite：空间代码的查询全部
+// await，形状与空间版一致；batch 由驱动的 batchCallback 提供
+// （一批语句一个事务）。
+type RemoteMethod = "run" | "all" | "values" | "get";
+function runRemote(sql: string, params: unknown[], method: RemoteMethod) {
+  const stmt = sqlite.prepare(sql);
+  stmt.setReturnArrays(true);
+  const bound = params.map((v) =>
+    typeof v === "boolean" ? (v ? 1 : 0) : (v as never),
+  );
+  if (method === "run") {
+    stmt.run(...bound);
+    return { rows: [] as unknown[] };
+  }
+  if (method === "get") {
+    return { rows: (stmt.get(...bound) as unknown[]) ?? [] };
+  }
+  return { rows: stmt.all(...bound) as unknown[][] };
+}
+const db = drizzle(
+  async (sql, params, method) => runRemote(sql, params, method),
+  async (batch) => {
+    sqlite.exec("BEGIN");
+    try {
+      const results = batch.map((q) => runRemote(q.sql, q.params, q.method));
+      sqlite.exec("COMMIT");
+      return results;
+    } catch (err) {
+      sqlite.exec("ROLLBACK");
+      throw err;
     }
-    const value = Reflect.get(target, prop, receiver);
-    return typeof value === "function" ? value.bind(target) : value;
   },
-});
+  { schema },
+);
 const actionNames = Object.keys(Actions);
 
 async function invoke(name: string, args: unknown): Promise<unknown> {
@@ -112,35 +140,58 @@ async function ingestBackgroundFile() {
 const clientDir = join(root, "standalone", "dist", "client");
 const port = Number(process.env.PORT || 4174);
 
-const server = Bun.serve({
-  port,
-  async fetch(req) {
-    const url = new URL(req.url);
-    if (url.pathname === "/actions" && req.method === "POST") {
-      try {
-        const body = (await req.json()) as { action: string; args?: unknown };
-        const result = await invoke(body.action, body.args);
-        return Response.json({ ok: true, result });
-      } catch (err) {
-        return Response.json(
-          { ok: false, error: err instanceof Error ? err.message : String(err) },
-          { status: 400 },
-        );
-      }
-    }
-    if (url.pathname === "/healthz") return Response.json({ ok: true });
-    const rel = url.pathname === "/" ? "index.html" : url.pathname.slice(1);
-    const file = Bun.file(join(clientDir, rel));
-    if (await file.exists()) return new Response(file);
-    const index = Bun.file(join(clientDir, "index.html"));
-    if (await index.exists()) return new Response(index);
-    return new Response("client 未构建：先 bun run build:standalone", {
-      status: 503,
-    });
-  },
-});
+const MIME: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".webp": "image/webp",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".svg": "image/svg+xml",
+  ".json": "application/json",
+};
 
-console.log(`muse-talk 独立版 http://localhost:${server.port}（数据 ${dataDir}）`);
+const server = createServer(async (req, res) => {
+  const url = new URL(req.url ?? "/", "http://localhost");
+  const sendJson = (status: number, body: unknown) => {
+    res.writeHead(status, { "content-type": "application/json; charset=utf-8" });
+    res.end(JSON.stringify(body));
+  };
+  if (url.pathname === "/actions" && req.method === "POST") {
+    try {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(chunk as Buffer);
+      const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
+        action: string;
+        args?: unknown;
+      };
+      const result = await invoke(body.action, body.args);
+      sendJson(200, { ok: true, result });
+    } catch (err) {
+      sendJson(400, {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+    return;
+  }
+  if (url.pathname === "/healthz") return sendJson(200, { ok: true });
+  const rel = url.pathname === "/" ? "index.html" : url.pathname.slice(1);
+  const filePath = join(clientDir, rel);
+  const target = existsSync(filePath) ? filePath : join(clientDir, "index.html");
+  if (!existsSync(target)) {
+    res.writeHead(503, { "content-type": "text/plain; charset=utf-8" });
+    res.end("client 未构建：先 npm run build");
+    return;
+  }
+  res.writeHead(200, {
+    "content-type": MIME[extname(target)] ?? "application/octet-stream",
+  });
+  res.end(readFileSync(target));
+});
+await new Promise<void>((resolve) => server.listen(port, resolve));
+
+console.log(`muse-talk 独立版 http://localhost:${port}（数据 ${dataDir}）`);
 void ingestBackgroundFile();
 
 // 定时同步：SYNC_HOURS 默认 0.5（与空间版每半小时一致），设 0

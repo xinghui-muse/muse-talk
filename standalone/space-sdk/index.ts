@@ -3,18 +3,16 @@
 // 独立运行时由 standalone/server.ts 组装 Ctx 后调用 handler。
 // 空间代码本身不改，覆盖同步时只覆盖底子、这一层不动。
 
-import type { BunSQLiteDatabase } from "drizzle-orm/bun-sqlite";
+import type { SqliteRemoteDatabase } from "drizzle-orm/sqlite-proxy";
 import { z } from "zod";
 
 export { z };
 
 export interface Ctx {
-  // drizzle 数据库句柄（独立版 bun:sqlite）。泛型参数是 schema 模块，
-  // 与空间版同一调用形状：ctx.db<typeof schema>()。batch 由
-  // standalone/server.ts 在运行时补上（bun:sqlite 版 drizzle 没有）。
-  db<T extends Record<string, unknown> = Record<string, unknown>>(): BunSQLiteDatabase<T> & {
-    batch: (statements: readonly unknown[]) => Promise<unknown[]>;
-  };
+  // drizzle 数据库句柄（独立版 node:sqlite，经 sqlite-proxy 驱动）。
+  // 泛型参数是 schema 模块，与空间版同一调用形状：
+  // ctx.db<typeof schema>()，含 batch。
+  db<T extends Record<string, unknown> = Record<string, unknown>>(): SqliteRemoteDatabase<T>;
   viewer: { isOwner: boolean } | null;
   invalidateQueries(opts: { queryKeys: unknown[][] }): void;
   agent: {
