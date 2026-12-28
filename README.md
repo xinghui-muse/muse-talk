@@ -5,13 +5,20 @@
 muse-talk 就是这样一个陪聊空间：一个完整的人，站在你面前的场景里和你说话。独立运行，或者装进 Muse 让她成为你的 Muse 本人。
 
 <p>
+<img src="docs/images/sample.jpg" width="200" alt="陪聊空间样例">
+<img src="docs/images/sample-2.jpg" width="200" alt="陪聊空间样例">
+<img src="docs/images/sample-3.jpg" width="200" alt="陪聊空间样例">
+<img src="docs/images/sample-4.jpg" width="200" alt="陪聊空间样例">
+</p>
+
+仓库里默认住着示例角色沈青禾，植物园温室管理员，完整角色包随仓库分发；换上你自己的角色包，住进来的就是你想见的那个人。
+
+<p>
 <img src="docs/character-pack/example/client/faces/neutral.webp" width="200" alt="示例角色沈青禾">
 <img src="docs/character-pack/example/client/faces/happy.webp" width="200" alt="示例角色沈青禾">
 <img src="docs/character-pack/example/client/faces/shy.webp" width="200" alt="示例角色沈青禾">
 <img src="docs/character-pack/example/client/faces/sleepy.webp" width="200" alt="示例角色沈青禾">
 </p>
-
-仓库里默认住着示例角色沈青禾，植物园温室管理员，完整角色包随仓库分发；换上你自己的角色包，住进来的就是你想见的那个人。
 
 ## 她是什么样
 
