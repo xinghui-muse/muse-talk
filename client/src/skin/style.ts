@@ -117,12 +117,20 @@ export const CSS = pack.themeCss + `
    只由 Stage 的同步动画驱动，不和它打架。 */
 .bubble p { min-height: 0; max-height: 100%; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: none; scrollbar-gutter: stable; overflow-anchor: none; font-family: "Noto Serif SC", "Songti SC", "STSong", "SimSun", serif; font-size: 17px; letter-spacing: 0.02em; line-height: 1.75; overflow-wrap: anywhere; word-break: auto-phrase; }
 .bubble p::-webkit-scrollbar { display: none; }
-.bubble .seg { animation: appear 0.3s ease-out; }
+.bubble .seg { animation: appear 0.3s ease-out; transition: opacity 0.45s ease; }
+/* 已播放淡化：播过的句子退到七成，正在说的那句全亮
+   （worldsim 聊聊同款 opacity-70，这里加过渡让明暗交接
+   平滑）；补条在途整条退档，播完恢复全亮。 */
+.bubble .seg.played { opacity: 0.7; }
 @keyframes appear { from { opacity: 0; } }
 .dots { display: flex; gap: 7px; align-self: center; margin-block: auto; }
 .dots i { width: 9px; height: 9px; border-radius: 50%; background: var(--muted); animation: hop 1.2s ease-in-out infinite; }
 .dots i:nth-child(2) { animation-delay: 0.15s; }
 .dots i:nth-child(3) { animation-delay: 0.3s; }
+.more-dots { display: inline-flex; gap: 5px; margin-left: 8px; vertical-align: middle; }
+.more-dots i { width: 6px; height: 6px; border-radius: 50%; background: var(--muted); animation: hop 1.2s ease-in-out infinite; }
+.more-dots i:nth-child(2) { animation-delay: 0.15s; }
+.more-dots i:nth-child(3) { animation-delay: 0.3s; }
 @keyframes hop { 0%, 60%, 100% { opacity: 0.45; } 30% { opacity: 1; transform: translateY(-5px); } }
 
 /* ---------- 输入区 ---------- */

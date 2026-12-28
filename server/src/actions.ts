@@ -5,9 +5,9 @@
 // 切换表情。纯文字，没有语音。值得记住的事由 agent 存下（remember）。
 // 角色专属文案（名字、代词、同步说明）取自角色包（pack.ts 接缝）。
 //
-// agent 调用的动作（saveReply、remember）不能调用
+// agent 调用的动作（saveReply、fetchBackground、remember）不能调用
 // ctx.invalidateQueries()，否则宿主会在每条回复到达时刷新页面；
-// 页面靠轮询拿回复。
+// 页面靠轮询拿回复，多条气泡逐条轮询到、逐条播放。
 import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
 import { asc, desc, eq, isNotNull, ne } from "drizzle-orm";
 import type { BatchItem } from "drizzle-orm/batch";
@@ -30,7 +30,9 @@ import {
   openingPrompt,
   replyPrompt,
   syncPrompt,
+  type Bubble,
   type LocalTime,
+  type PromptContext,
   type Segment,
 } from "./talk";
 
@@ -38,6 +40,11 @@ const HISTORY_TURNS = 10;
 const MEMORY_LIMIT = 40;
 
 const segmentSchema = z.object({ emotion: z.string(), text: z.string() });
+const bubbleSchema = z.object({
+  seq: z.number(),
+  moreComing: z.boolean(),
+  segments: z.array(segmentSchema),
+});
 const turnSchema = z.object({
   id: z.number(),
   // turn 是用户说的一轮，opening 是角色先开口的开场（userText 为空）。
@@ -47,6 +54,9 @@ const turnSchema = z.object({
   createdAt: z.string(),
   dispatched: z.boolean(),
   segments: z.array(segmentSchema).nullable(),
+  /** 多条气泡（seq/moreComing）；旧记录为 null，页面按单条处理。 */
+  bubbles: z.array(bubbleSchema).nullable(),
+  moreComing: z.boolean(),
   repliedAt: z.string().nullable(),
   error: z.string().nullable(),
 });
@@ -62,6 +72,33 @@ function parseSegments(json: string | null): Segment[] | null {
   }
 }
 
+function parseBubbles(json: string | null): Bubble[] | null {
+  if (!json) return null;
+  try {
+    const parsed = JSON.parse(json) as Bubble[];
+    return Array.isArray(parsed) && parsed.length ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 把一条新气泡并进已有的：同 seq 替换（重试去重），按 seq 排序。
+ * 旧记录只有 segments 没有 bubbles 时，先把它当作 seq 1。
+ */
+function mergeBubble(existingJson: string | null, legacySegments: string | null, bubble: Bubble): Bubble[] {
+  const bySeq = new Map<number, Bubble>();
+  const existing = parseBubbles(existingJson);
+  if (existing) {
+    for (const b of existing) bySeq.set(b.seq, b);
+  } else {
+    const legacy = parseSegments(legacySegments);
+    if (legacy?.length && bubble.seq !== 1) bySeq.set(1, { seq: 1, moreComing: false, segments: legacy });
+  }
+  bySeq.set(bubble.seq, bubble);
+  return [...bySeq.values()].sort((a, b) => a.seq - b.seq);
+}
+
 function toTurn(row: TurnRow) {
   return {
     id: row.id,
@@ -71,6 +108,8 @@ function toTurn(row: TurnRow) {
     createdAt: row.createdAt.toISOString(),
     dispatched: row.dispatched === 1,
     segments: parseSegments(row.segments),
+    bubbles: parseBubbles(row.bubbles),
+    moreComing: row.moreComing === 1,
     repliedAt: row.repliedAt ? row.repliedAt.toISOString() : null,
     error: row.error,
   };
@@ -81,6 +120,8 @@ const openingSchema = z.object({
   createdAt: z.string(),
   dispatched: z.boolean(),
   segments: z.array(segmentSchema).nullable(),
+  bubbles: z.array(bubbleSchema).nullable(),
+  moreComing: z.boolean(),
   repliedAt: z.string().nullable(),
   error: z.string().nullable(),
 });
@@ -93,6 +134,8 @@ function toOpening(row: OpeningRow) {
     createdAt: row.createdAt.toISOString(),
     dispatched: row.dispatched === 1,
     segments: parseSegments(row.segments),
+    bubbles: parseBubbles(row.bubbles),
+    moreComing: row.moreComing === 1,
     repliedAt: row.repliedAt ? row.repliedAt.toISOString() : null,
     error: row.error,
   };
@@ -214,6 +257,9 @@ const sharedStatusSchema = z.object({
   backgroundSyncedAt: z.string().nullable(),
   backgroundSections: z.array(z.string()),
   backgroundChars: z.number(),
+  /** 常驻精简核心与背景目录索引的字数（双系统聊天，同步时预生成）；还没有为 0。 */
+  backgroundCoreChars: z.number(),
+  backgroundIndexChars: z.number(),
 });
 
 function toSharedItem(row: SharedRow) {
@@ -277,6 +323,52 @@ function assembleBackground(sections: { title: string; text: string }[]): string
 /** 背景文件里的节名，按出现顺序；没有节标记时为空。 */
 function backgroundSections(text: string): string[] {
   return [...text.matchAll(SECTION_MARKER)].map((m) => m[1] ?? "").filter(Boolean);
+}
+
+/** 背景文件按节标记切开：每节标题与正文（不含节标记）。没有标记时为空。 */
+function sectionBodies(text: string): { title: string; body: string }[] {
+  const markers = [...text.matchAll(SECTION_MARKER)];
+  return markers.flatMap((marker, i) => {
+    const title = marker[1] ?? "";
+    if (!title || marker.index === undefined) return [];
+    const start = marker.index + marker[0].length;
+    const end = markers[i + 1]?.index ?? text.length;
+    return [{ title, body: text.slice(start, end).trim() }];
+  });
+}
+
+/**
+ * 同步没带目录索引时按节标记派生一份：每节标题、字数、开头一两句
+ * 和小节名。同步 agent 送来的索引（带何时需要调取）优先，这份只兜底，
+ * 保证背景在、索引就在，聊天永远有目录可查。
+ */
+function deriveIndex(text: string): string {
+  const sections = sectionBodies(text);
+  if (!sections.length) return "";
+  return sections
+    .map(({ title, body }) => {
+      const prose = body
+        .split("\n")
+        .map((line) => line.replace(/^#{1,6}\s*/, "").replace(/^[-*>\s]+/, "").trim())
+        .filter((line) => line && line !== title && !line.startsWith("<!--"))
+        .join(" ")
+        .replace(/\s+/g, " ");
+      const excerpt = prose.length > 140 ? `${prose.slice(0, 140)}…` : prose;
+      const subheads = [...body.matchAll(/^#{2,4}\s+(.+)$/gm)]
+        .map((m) => (m[1] ?? "").trim())
+        .filter((h) => h && h !== title)
+        .slice(0, 6);
+      const tail = subheads.length ? `小节：${subheads.join("、")}。` : "";
+      return `- 《${title}》（约${body.length}字）：${excerpt}${tail}`;
+    })
+    .join("\n");
+}
+
+/** 档案指纹：核心生成时记下，档案改过指纹对不上，核心失效回落全档案。 */
+function archiveHash(archiveText: string): string {
+  let hash = 5381;
+  for (let i = 0; i < archiveText.length; i++) hash = ((hash << 5) + hash + archiveText.charCodeAt(i)) | 0;
+  return String(hash >>> 0);
 }
 
 /** 取出某一节的整段（含节标记与标题）；没有这一节时为 null。 */
@@ -350,26 +442,67 @@ async function loadBackground(ctx: Ctx): Promise<Background> {
   return { text: assembleBackground(sections), syncedAt };
 }
 
-/** 背景文件整份落存，并清掉旧形态的键——从此只有这一份。 */
-async function saveBackground(ctx: Ctx, text: string) {
+/**
+ * 背景文件整份落存，并清掉旧形态的键——从此只有这一份。双系统
+ * 聊天的核心与索引同批落存：同步 agent 送来的优先；没送索引就
+ * 按节标记派生；没送核心（旧通道）就清掉旧核心，聊天回落全
+ * 档案加近况，直到下一次完整同步带核心进来。
+ */
+async function saveBackground(
+  ctx: Ctx,
+  text: string,
+  opts?: { core?: string | null; index?: string | null; coreArchiveHash?: string },
+) {
   const now = String(Date.now());
   const db = ctx.db<typeof schema>();
+  const upsert = (key: string, value: string) =>
+    db
+      .insert(schema.settings)
+      .values({ key, value })
+      .onConflictDoUpdate({ target: schema.settings.key, set: { value } });
+  const index = opts?.index?.trim() ? opts.index.trim() : deriveIndex(text);
   const statements: BatchItem<"sqlite">[] = [
-    db
-      .insert(schema.settings)
-      .values({ key: "background_file", value: text })
-      .onConflictDoUpdate({ target: schema.settings.key, set: { value: text } }),
-    db
-      .insert(schema.settings)
-      .values({ key: "background_file_synced_at", value: now })
-      .onConflictDoUpdate({ target: schema.settings.key, set: { value: now } }),
+    upsert("background_file", text),
+    upsert("background_file_synced_at", now),
     db.delete(schema.settings).where(eq(schema.settings.key, "sync_bundle")),
     db.delete(schema.settings).where(eq(schema.settings.key, "sync_bundle_synced_at")),
     db.delete(schema.settings).where(eq(schema.settings.key, "memory_file")),
     db.delete(schema.settings).where(eq(schema.settings.key, "memory_file_synced_at")),
   ];
+  if (index) statements.push(upsert("background_index", index));
+  else statements.push(db.delete(schema.settings).where(eq(schema.settings.key, "background_index")));
+  if (opts?.core?.trim()) {
+    statements.push(upsert("background_core", opts.core.trim()));
+    statements.push(upsert("background_core_archive_hash", opts.coreArchiveHash ?? ""));
+  } else {
+    statements.push(db.delete(schema.settings).where(eq(schema.settings.key, "background_core")));
+    statements.push(db.delete(schema.settings).where(eq(schema.settings.key, "background_core_archive_hash")));
+  }
   const [first, ...rest] = statements;
   if (first) await db.batch([first, ...rest]);
+}
+
+/**
+ * 开场/聊天提示的常驻部分：精简核心（档案改过则失效）、背景目录
+ * 索引（还没有就按现有背景派生并缓存，存量背景不用等下一次同步）、
+ * 近况提要。整份背景不进提示，只供 fetchBackground 按需取段。
+ */
+async function loadPromptContext(ctx: Ctx, sections: ArchiveSection[]): Promise<PromptContext> {
+  const background = await loadBackground(ctx);
+  let index = await loadSetting(ctx, "background_index");
+  if (!index?.trim() && background.text) {
+    index = deriveIndex(background.text) || null;
+    if (index) await saveSetting(ctx, "background_index", index);
+  }
+  const core = await loadSetting(ctx, "background_core");
+  const coreHash = await loadSetting(ctx, "background_core_archive_hash");
+  const coreFresh = core?.trim() && coreHash === archiveHash(renderArchive(sections)) ? core : null;
+  const shared = await loadShared(ctx);
+  return {
+    core: coreFresh,
+    index: index?.trim() ? index : null,
+    shared: shared.map((row) => ({ topic: row.topic, text: row.text })),
+  };
 }
 
 /**
@@ -404,6 +537,8 @@ async function sharedStatus(ctx: Ctx) {
     backgroundSyncedAt: background.text && background.syncedAt ? new Date(background.syncedAt).toISOString() : null,
     backgroundSections: background.text ? backgroundSections(background.text) : [],
     backgroundChars: background.text?.length ?? 0,
+    backgroundCoreChars: (await loadSetting(ctx, "background_core"))?.length ?? 0,
+    backgroundIndexChars: (await loadSetting(ctx, "background_index"))?.length ?? 0,
   };
 }
 
@@ -474,7 +609,7 @@ export const Actions = {
         userText: args.text,
         history: [...history].reverse().map((t) => ({ userText: t.userText, segments: parseSegments(t.segments) })),
         memories: memories.map((m) => m.text),
-        background: (await loadBackground(ctx)).text,
+        context: await loadPromptContext(ctx, sections),
         archive: renderArchive(sections),
         name: archiveName(sections),
         time,
@@ -499,21 +634,37 @@ export const Actions = {
   }),
 
   saveReply: defineAction({
-    description: `Muse 的 agent 用这个动作送回${character.name}的文字回复：segments 是一句一个 { emotion, text }，emotion 取 ${EMOTIONS.join("、")} 之一，text 为简体中文。`,
+    description: `Muse 的 agent 用这个动作送回${character.name}的文字回复，多条气泡协议：同一轮每条带 turnId 与 seq（从 1 起），后面还有补条时 moreComing 为 true、末条为 false；segments 是一句一个 { emotion, text }，emotion 取 ${EMOTIONS.join("、")} 之一，text 为简体中文。同 turnId+seq 重试去重。`,
     request: z.object({
       turnId: z.number().int(),
+      seq: z.number().int().min(1).max(6).default(1),
+      moreComing: z.boolean().default(false),
       segments: z.array(segmentSchema).min(1).max(8),
     }),
-    response: z.object({ ok: z.boolean(), segments: z.number() }),
+    response: z.object({ ok: z.boolean(), seq: z.number(), moreComing: z.boolean(), bubbles: z.number() }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const segments = normalize(args.segments);
       if (segments.length === 0) throw new Error("segments 里没有句子");
+      const [turn] = await db.select().from(schema.turns).where(eq(schema.turns.id, args.turnId)).limit(1);
+      if (!turn) throw new Error("这一轮不存在");
+      const bubbles = mergeBubble(turn.bubbles, turn.segments, {
+        seq: args.seq,
+        moreComing: args.moreComing,
+        segments,
+      });
+      const moreComing = bubbles.at(-1)?.moreComing ?? false;
       await db
         .update(schema.turns)
-        .set({ segments: JSON.stringify(segments), repliedAt: new Date(), error: null })
+        .set({
+          segments: JSON.stringify(bubbles.flatMap((b) => b.segments)),
+          bubbles: JSON.stringify(bubbles),
+          moreComing: moreComing ? 1 : 0,
+          repliedAt: new Date(),
+          error: null,
+        })
         .where(eq(schema.turns.id, args.turnId));
-      return { ok: true, segments: segments.length };
+      return { ok: true, seq: args.seq, moreComing, bubbles: bubbles.length };
     },
   }),
 
@@ -600,7 +751,7 @@ export const Actions = {
         openingId: row.id,
         history: [...history].reverse().map((t) => ({ userText: t.userText, segments: parseSegments(t.segments) })),
         memories: memories.map((m) => m.text),
-        background: (await loadBackground(ctx)).text,
+        context: await loadPromptContext(ctx, sections),
         archive: renderArchive(sections),
         name: archiveName(sections),
         time: {
@@ -637,12 +788,14 @@ export const Actions = {
   }),
 
   saveOpening: defineAction({
-    description: `Muse 的 agent 用这个动作送回${character.name}这次进入时先说的开场：segments 是一句一个 { emotion, text }，emotion 取 ${EMOTIONS.join("、")} 之一，text 为简体中文。`,
+    description: `Muse 的 agent 用这个动作送回${character.name}这次进入时先说的开场，多条气泡协议同 saveReply：每条带 openingId 与 seq，后面还有补条时 moreComing 为 true、末条为 false；segments 是一句一个 { emotion, text }，emotion 取 ${EMOTIONS.join("、")} 之一，text 为简体中文。`,
     request: z.object({
       openingId: z.number().int(),
+      seq: z.number().int().min(1).max(6).default(1),
+      moreComing: z.boolean().default(false),
       segments: z.array(segmentSchema).min(1).max(8),
     }),
-    response: z.object({ ok: z.boolean(), segments: z.number() }),
+    response: z.object({ ok: z.boolean(), seq: z.number(), moreComing: z.boolean(), bubbles: z.number() }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const segments = normalize(args.segments);
@@ -652,33 +805,53 @@ export const Actions = {
         .from(schema.openings)
         .where(eq(schema.openings.id, args.openingId))
         .limit(1);
+      if (!opening) throw new Error("这次开场不存在");
+      const bubbles = mergeBubble(opening.bubbles, opening.segments, {
+        seq: args.seq,
+        moreComing: args.moreComing,
+        segments,
+      });
+      const flat = bubbles.flatMap((b) => b.segments);
+      const moreComing = bubbles.at(-1)?.moreComing ?? false;
       const repliedAt = new Date();
       await db
         .update(schema.openings)
-        .set({ segments: JSON.stringify(segments), repliedAt, error: null })
+        .set({
+          segments: JSON.stringify(flat),
+          bubbles: JSON.stringify(bubbles),
+          moreComing: moreComing ? 1 : 0,
+          repliedAt,
+          error: null,
+        })
         .where(eq(schema.openings.id, args.openingId));
       // 开场白是角色说的话，记成正式一轮进对话历史：历史面板能看能
       // 重播，后续回复的上下文也包含它。openingId 唯一，同一开场
-      // 重复送达只更新不重记。createdAt 用开场开始的时刻，排在
-      // 用户随后说的话前面。
-      if (opening) {
-        await db
-          .insert(schema.turns)
-          .values({
-            kind: "opening",
-            openingId: opening.id,
-            userText: "",
-            createdAt: opening.createdAt,
-            dispatched: 1,
-            segments: JSON.stringify(segments),
+      // 多条气泡逐条更新同一轮，不重记。createdAt 用开场开始的
+      // 时刻，排在用户随后说的话前面。
+      await db
+        .insert(schema.turns)
+        .values({
+          kind: "opening",
+          openingId: opening.id,
+          userText: "",
+          createdAt: opening.createdAt,
+          dispatched: 1,
+          segments: JSON.stringify(flat),
+          bubbles: JSON.stringify(bubbles),
+          moreComing: moreComing ? 1 : 0,
+          repliedAt,
+        })
+        .onConflictDoUpdate({
+          target: schema.turns.openingId,
+          set: {
+            segments: JSON.stringify(flat),
+            bubbles: JSON.stringify(bubbles),
+            moreComing: moreComing ? 1 : 0,
             repliedAt,
-          })
-          .onConflictDoUpdate({
-            target: schema.turns.openingId,
-            set: { segments: JSON.stringify(segments), repliedAt, error: null },
-          });
-      }
-      return { ok: true, segments: segments.length };
+            error: null,
+          },
+        });
+      return { ok: true, seq: args.seq, moreComing, bubbles: bubbles.length };
     },
   }),
 
@@ -732,6 +905,95 @@ export const Actions = {
       const db = ctx.db<typeof schema>();
       await db.delete(schema.settings).where(eq(schema.settings.key, "archive"));
       return toArchiveResponse(DEFAULT_ARCHIVE, true);
+    },
+  }),
+
+  fetchBackground: defineAction({
+    description: `${character.name}聊天时按需调取背景原文（只读）：sections 按背景目录索引里的节标题取整节（可一次多节），keywords 在整份背景里搜相关段落，searchChat 为 true 时连过去的聊天记录一起搜。常驻核心里没有的旧决定、人物、项目、硬事实或具体数字日期，先自然接话再调这个核对、补一条。`,
+    request: z.object({
+      sections: z.array(z.string().trim().min(1).max(80)).max(6).optional(),
+      keywords: z.array(z.string().trim().min(1).max(64)).max(6).optional(),
+      searchChat: z.boolean().optional(),
+    }),
+    response: z.object({
+      sections: z.array(z.object({ title: z.string(), text: z.string(), truncated: z.boolean() })),
+      excerpts: z.array(z.object({ section: z.string(), keyword: z.string(), text: z.string() })),
+      chatMatches: z.array(z.object({ at: z.string(), userText: z.string(), replyText: z.string() })),
+      availableSections: z.array(z.string()),
+      notFound: z.array(z.string()),
+    }),
+    async handler(ctx, args) {
+      const background = (await loadBackground(ctx)).text;
+      const bodies = background ? sectionBodies(background) : [];
+      const availableSections = bodies.map((b) => b.title);
+      const notFound: string[] = [];
+      const sections: { title: string; text: string; truncated: boolean }[] = [];
+      let budget = 48_000;
+      for (const wanted of args.sections ?? []) {
+        const hit =
+          bodies.find((b) => b.title === wanted) ?? bodies.find((b) => b.title.includes(wanted) || wanted.includes(b.title));
+        if (!hit) {
+          notFound.push(wanted);
+          continue;
+        }
+        if (sections.some((x) => x.title === hit.title)) continue;
+        const cap = Math.min(24_000, budget);
+        const text = hit.body.slice(0, cap);
+        budget -= text.length;
+        sections.push({ title: hit.title, text, truncated: text.length < hit.body.length });
+        if (budget <= 0) break;
+      }
+      const excerpts: { section: string; keyword: string; text: string }[] = [];
+      for (const keyword of args.keywords ?? []) {
+        let found = false;
+        for (const { title, body } of bodies) {
+          if (excerpts.length >= 12) break;
+          let from = 0;
+          let perSection = 0;
+          while (perSection < 2 && excerpts.length < 12) {
+            const at = body.toLowerCase().indexOf(keyword.toLowerCase(), from);
+            if (at < 0) break;
+            found = true;
+            const start = Math.max(0, at - 280);
+            const end = Math.min(body.length, at + keyword.length + 280);
+            excerpts.push({
+              section: title,
+              keyword,
+              text: `${start > 0 ? "…" : ""}${body.slice(start, end).trim()}${end < body.length ? "…" : ""}`,
+            });
+            perSection++;
+            from = end;
+          }
+        }
+        if (!found && !args.searchChat) notFound.push(keyword);
+      }
+      const chatMatches: { at: string; userText: string; replyText: string }[] = [];
+      if (args.searchChat && args.keywords?.length) {
+        const db = ctx.db<typeof schema>();
+        const rows = await db
+          .select()
+          .from(schema.turns)
+          .orderBy(desc(schema.turns.createdAt), desc(schema.turns.id))
+          .limit(600);
+        for (const row of rows) {
+          if (chatMatches.length >= 10) break;
+          const replyText = (parseSegments(row.segments) ?? []).map((seg) => seg.text).join("");
+          const haystack = `${row.userText}\n${replyText}`.toLowerCase();
+          if (args.keywords.some((k) => haystack.includes(k.toLowerCase()))) {
+            chatMatches.push({
+              at: row.createdAt.toISOString(),
+              userText: row.userText.slice(0, 300),
+              replyText: replyText.slice(0, 600),
+            });
+          }
+        }
+        for (const keyword of args.keywords) {
+          const inBackground = excerpts.some((e) => e.keyword === keyword);
+          const inChat = chatMatches.some((m) => `${m.userText}${m.replyText}`.toLowerCase().includes(keyword.toLowerCase()));
+          if (!inBackground && !inChat) notFound.push(keyword);
+        }
+      }
+      return { sections, excerpts, chatMatches, availableSections, notFound };
     },
   }),
 
@@ -856,13 +1118,37 @@ export const Actions = {
 
   syncBackgroundFile: defineAction({
     description: fillTemplate(pack.sync.syncBackgroundDescription, { name: character.name }),
-    request: z.object({ text: z.string().min(1).max(600_000) }),
-    response: z.object({ ok: z.boolean(), chars: z.number(), sections: z.array(z.string()) }),
+    request: z.object({
+      text: z.string().min(1).max(600_000),
+      /** 常驻精简核心（身份语气/档案要点、共识要点），同步时预生成；没送则聊天回落全档案。 */
+      core: z.string().max(30_000).optional(),
+      /** 背景目录索引（每节标题加一两句说明、何时需要调取）；没送则落库时按节标记派生。 */
+      index: z.string().max(30_000).optional(),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      chars: z.number(),
+      sections: z.array(z.string()),
+      coreChars: z.number(),
+      indexChars: z.number(),
+    }),
     async handler(ctx, args) {
       if (!args.text.trim()) throw new Error("背景文件是空的");
       const text = await withMemorySection(ctx, args.text.trim());
-      await saveBackground(ctx, text);
-      return { ok: true, chars: text.length, sections: backgroundSections(text) };
+      const { sections } = await loadArchive(ctx);
+      await saveBackground(ctx, text, {
+        core: args.core ?? null,
+        index: args.index ?? null,
+        coreArchiveHash: archiveHash(renderArchive(sections)),
+      });
+      const index = args.index?.trim() ? args.index.trim() : deriveIndex(text);
+      return {
+        ok: true,
+        chars: text.length,
+        sections: backgroundSections(text),
+        coreChars: args.core?.trim().length ?? 0,
+        indexChars: index.length,
+      };
     },
   }),
 

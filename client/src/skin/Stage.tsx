@@ -48,7 +48,11 @@ export function Stage({
   );
 
   const showPending = waitingFor === "reply" && pendingText !== null;
-  const showDots = !showPending && (!loaded || waitingFor === "opening");
+  // 还没开口才只显示小点；已经说了（补条在途）就把上一条留
+  // 在气泡里、句末加小点，开场和回复同一套，不整块换掉。
+  const showDots = !showPending && lines.length === 0 && (!loaded || waitingFor === "opening");
+  // 补条在途：上一条留在气泡里，句末小点表示她还在想、接着说。
+  const showMoreDots = !showPending && waitingFor !== null && lines.length > 0;
   const showBubble = showDots || lines.length > 0;
 
   // 内容变了（新一句、等角色开口、开始说话）：在绘制前量好起点和
@@ -136,8 +140,24 @@ export function Stage({
             ) : (
               <p ref={textRef}>
                 {lines.map((line, i) => (
-                  <span key={i} className="seg">{line}</span>
+                  // 已播放淡化（与 worldsim 聊聊同构）：正在说的
+                  // 那句全亮，前面播过的退一档；补条在途时整条
+                  // 都播过了、全部退档，等新一条从全亮开始；播
+                  // 完回到全文全亮。
+                  <span
+                    key={i}
+                    className={`seg${mood === "speaking" ? (i < lines.length - 1 ? " played" : "") : showMoreDots ? " played" : ""}`}
+                  >
+                    {line}
+                  </span>
                 ))}
+                {showMoreDots && (
+                  <span className="more-dots" role="img" aria-label={pack.copy.thinking}>
+                    <i />
+                    <i />
+                    <i />
+                  </span>
+                )}
               </p>
             )}
           </div>

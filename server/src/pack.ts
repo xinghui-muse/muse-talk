@@ -49,16 +49,18 @@ export type PromptCopy = {
   replyLastSuffix: string;
   /** 没有本地时间时的场景句。 */
   replySceneFallback: string;
-  /** 档案段的引言（回复用）。 */
+  /** 档案段的引言（回复用；核心失效、带全档案时）。 */
   archiveIntro: string;
-  /** 档案段的引言（开场用）。 */
+  /** 档案段的引言（开场用；核心失效、带全档案时）。 */
   archiveIntroOpening: string;
-  /** 背景文件段的标题。 */
-  backgroundHeading: string;
-  /** 背景文件还没同步过来时的占位。 */
+  /** 常驻核心段的标题（双系统聊天：身份语气/档案要点与共识要点，同步时预生成）。 */
+  coreHeading: string;
+  /** 常驻核心段的说明（核心原文跟在后面）。 */
+  coreIntro: string;
+  /** 背景目录索引段的标题（整份背景不进提示，按索引按需调取）。 */
+  indexHeading: string;
+  /** 背景还没同步过来时的占位。 */
   backgroundMissing: string;
-  /** 背景文件段的说明（文件原文跟在后面）。 */
-  backgroundIntro: string;
   /** 「记得的事」段标题。 */
   memoriesHeading: string;
   /** 回复任务第 1 件（逐句送回）。 */

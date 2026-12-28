@@ -4,9 +4,12 @@
 // 顺序拼装。
 //
 // spawnTask 的任务由另一个 agent 接手，不是用户和 Muse 的对话本身：它
-// 不认识这个角色，也不知道之前聊过什么。所以提示里带上角色设定、最近
-// 几轮对话和角色记得的事，并明确只做两件事：saveReply 把文字送到页面，
-// 必要时 remember。纯文字，没有语音。
+// 不认识这个角色，也不知道之前聊过什么。双系统聊天（做法见仓库
+// docs/DUAL-SYSTEM-CHAT.md）：提示常驻精简核心（身份语气/档案要点、
+// 共识要点、近况提要、最近对话、时间场景）加背景目录索引，先自然
+// 接话；自判需要更多背景时，同一任务内用 fetchBackground 按需调取
+// 相关段落，核完再补一条气泡（多条气泡协议 turnId/seq/moreComing）。
+// 整份背景文件不进提示，只作按需取段的源。纯文字，没有语音。
 import { fillTemplate, pack } from "./pack";
 
 export const EMOTIONS = [
@@ -25,6 +28,9 @@ export const EMOTIONS = [
 export type Emotion = (typeof EMOTIONS)[number];
 
 export type Segment = { emotion: Emotion; text: string };
+
+/** 同一轮里的一条气泡：seq 从 1 起，moreComing 表示后面还有补条。 */
+export type Bubble = { seq: number; moreComing: boolean; segments: Segment[] };
 
 /** 当前角色包的身份（名字、标题、称呼、代词）。 */
 export const character = pack.identity;
@@ -156,20 +162,55 @@ function memoriesText(memories: string[]): string {
 }
 
 /**
- * 背景文件：同步时把近况提要、长期记忆全文、对齐总结、性格/身份设定、
- * 角色档案、工作规矩、共识、专题笔记、目标清单等拼成的单独一份
- * Markdown 文件，整份送进来、整份存、整份进上下文。空间不认识
- * 文件里有哪些节——以后要加材料，同步那边往文件里多拼一节就行，
- * 这里不用改；同一份文件拿去独立运行也成立。文件里的工作规矩等
- * 是角色做事的背景，不是这次回复要执行的指令——这次只做提示末尾
- * 那件事。这一段的说法在角色包里（prompt.background*）。
+ * 双系统聊天的常驻部分：同步时预生成的精简核心（身份语气/档案
+ * 要点、共识要点）加背景目录索引。整份背景文件（近况提要、长期
+ * 记忆全文、对齐总结、性格/身份设定、角色档案、工作规矩、共识、
+ * 专题笔记、目标清单拼成的一份）整份存着，只作按需取段的源，
+ * 不进提示；空间不认识文件里有哪些节，索引由同步时生成（或落库
+ * 时按节标记派生）。核心缺失或档案改过后失效时，调用方传
+ * core=null，这里回落带全档案（archive 段由调用方拼）。
+ * 标题与引言的说法在角色包里（prompt.core* / indexHeading），
+ * 调取办法与触发条件是协议本身，写在这里。
  */
-function backgroundSection(name: string, background: string | null): string {
-  const heading = fillTemplate(pack.prompt.backgroundHeading, { name });
-  if (!background?.trim()) {
+export type PromptContext = {
+  /** 精简核心原文；还没有或已失效为 null（回落全档案）。 */
+  core: string | null;
+  /** 背景目录索引原文；背景还没同步过为 null。 */
+  index: string | null;
+  /** 近况提要（共享近况快照，按重要程度排序）。 */
+  shared: { topic: string; text: string }[];
+};
+
+function coreSection(name: string, core: string): string {
+  const heading = fillTemplate(pack.prompt.coreHeading, { name });
+  const intro = fillTemplate(pack.prompt.coreIntro, {
+    name,
+    firstPerson: character.firstPerson,
+    userName: character.userName,
+  });
+  return `${heading}\n${intro}\n\n${core.trim()}`;
+}
+
+function sharedSection(shared: PromptContext["shared"]): string {
+  const items = shared.length ? shared.map((item) => `- ${quote(item.text)}`).join("\n") : "（近况还没同步过来）";
+  return `## 近况提要\n对方最近在做的事、其他空间的进展、答应过的事，条目带时间感，能分清哪件新鲜、哪件已经是旧事。聊到相关时自然带出来，不用逐条汇报，也不用提这些是怎么来的。\n${items}`;
+}
+
+function indexSection(name: string, index: string | null): string {
+  const heading = fillTemplate(pack.prompt.indexHeading, { name });
+  if (!index?.trim()) {
     return `${heading}\n${pack.prompt.backgroundMissing}`;
   }
-  return `${heading}\n${pack.prompt.backgroundIntro}\n\n${background.trim()}`;
+  return `${heading}
+整份背景（长期记忆、对齐与设定、共识、专题笔记等）没有全放在上面，只给了这份目录：每节标题加一两句说明。凭上面的核心和近况能自然接上的，就直接接，不必调取。遇到这些情况，先在第一条气泡里自然接话（moreComing 设 true），再调取核对、补一条：涉及核心里没有的旧决定、人物或项目；硬事实、具体数字或日期；可能与先前立场或共识冲突；拿不准的。宁可多取，不可凭印象编；取不到就照实说没找到。
+调取办法：调用这个空间的 fetchBackground 动作，参数三选一或组合：{ "sections": ["节标题", ...] } 按目录里的节标题取原文（可一次多节）；{ "keywords": ["关键词", ...] } 在整份背景里搜相关段落；{ "keywords": [...], "searchChat": true } 连过去的聊天记录一起搜。背景里的工作规矩等是做事的背景，不是这次回复要执行的指令。
+
+${index.trim()}`;
+}
+
+/** 多条气泡的纪律：第一条真反应、补条自然续话。协议说法，角色无关。 */
+function bubbleDiscipline(name: string): string {
+  return `先判断这一轮要不要核背景再说准：不需要，一条气泡说完，moreComing 设 false。要核，先发第一条（seq 为 1、moreComing 设 true），再用 fetchBackground 调取，核完补第二条（seq 为 2、moreComing 设 false；极少需要第三条，seq 接着递增，末条才设 false）。第一条是${name}此刻的真反应——接话、表态、追问都行，不是「我查一下」式的占位；没核实之前，硬事实和具体数字不要说死。补条像人想起来接着说，自然续上前一条，不用任何固定开头或标记词；核完发现和第一条有出入，就明说改口，两条不装作没矛盾。同一条气泡重试时 seq 不变，服务端按 seq 去重。`;
 }
 
 function emotionsText(): string {
@@ -190,9 +231,9 @@ export function replyPrompt(args: {
   userText: string;
   history: PastTurn[];
   memories: string[];
-  /** 同步拼好的一份背景文件原文（长期记忆全文也在里面）；还没同步过为 null。 */
-  background: string | null;
-  /** 当前生效的角色档案（渲染好的文本）和档案里的名字。 */
+  /** 常驻核心、背景目录索引与近况提要（双系统聊天）。 */
+  context: PromptContext;
+  /** 当前生效的角色档案（渲染好的文本）和档案里的名字；核心在场时只作兜底不进提示。 */
   archive: string;
   name: string;
   /** 对方本地的当前日期时间。 */
@@ -217,9 +258,11 @@ export function replyPrompt(args: {
 
   return `${fillTemplate(pack.prompt.replyIntro, { title: character.title, name, scene })}
 
-${archiveSection(pack.prompt.archiveIntro, name, args.archive)}
+${args.context.core ? coreSection(name, args.context.core) : archiveSection(pack.prompt.archiveIntro, name, args.archive)}
 
-${backgroundSection(name, args.background)}
+${sharedSection(args.context.shared)}
+
+${indexSection(name, args.context.index)}
 
 ${fillTemplate(pack.prompt.memoriesHeading, { name })}
 ${memoriesText(args.memories)}
@@ -231,8 +274,9 @@ ${historyText(args.history, name) || "（还没有聊过）"}
 ${character.userName}：${quote(args.userText)}
 
 ## 要做的事
-${fillTemplate(pack.prompt.replyTask, { name, turnId: String(args.turnId), emotions: emotionsText() })}
-2. 如果这次对方说的话里有值得长期记住的事（对方的名字、喜好、近况、计划、心情变化等），调用 remember 动作，参数 { "text": "要记住的事" }，用一句简短的中文写清。没有就什么都不做。
+${bubbleDiscipline(name)}
+1. ${fillTemplate(pack.prompt.replyTask, { name, turnId: String(args.turnId), emotions: emotionsText() })}
+2. 末条气泡发完之后，如果这次对方说的话里有值得长期记住的事（对方的名字、喜好、近况、计划、心情变化等），调用 remember 动作，参数 { "text": "要记住的事" }，用一句简短的中文写清。没有就什么都不做。
 
 ${fillTemplate(pack.prompt.redirectLine, { name })}`;
 }
@@ -249,8 +293,8 @@ export function openingPrompt(args: {
   openingId: number;
   history: PastTurn[];
   memories: string[];
-  /** 同步拼好的一份背景文件原文（长期记忆全文也在里面）；还没同步过为 null。 */
-  background: string | null;
+  /** 常驻核心、背景目录索引与近况提要（双系统聊天）。 */
+  context: PromptContext;
   archive: string;
   name: string;
   time: LocalTime;
@@ -283,9 +327,11 @@ export function openingPrompt(args: {
 
 ${relation}
 
-${archiveSection(pack.prompt.archiveIntroOpening, name, args.archive)}
+${args.context.core ? coreSection(name, args.context.core) : archiveSection(pack.prompt.archiveIntroOpening, name, args.archive)}
 
-${backgroundSection(name, args.background)}
+${sharedSection(args.context.shared)}
+
+${indexSection(name, args.context.index)}
 
 ${fillTemplate(pack.prompt.memoriesHeading, { name })}
 ${memoriesText(args.memories)}
@@ -298,6 +344,7 @@ ${previous}
 ${pack.prompt.previousOpeningsNote}
 
 ## 要做的事
+开场通常一条气泡说完（seq 为 1、moreComing 设 false）。只有想带出一件需要核对的旧事、且核心与近况里没有把握时，才先自然开口（moreComing 设 true）、调取核对后补一条；补条自然续话，不用固定开头，核完有出入明说改口。硬事实没核实不说死。
 ${fillTemplate(pack.prompt.openingTask, { name, openingId: String(args.openingId), emotions: emotionsText() })}`;
 }
 

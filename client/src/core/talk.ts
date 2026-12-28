@@ -8,11 +8,11 @@
 import { useSyncExternalStore } from "react";
 import { api } from "../api";
 import { EXPRESSION_FADE, REPLAY_MIN_GAP, REST_AFTER, readingTime } from "../chat/timing";
-import { EMOTIONS, type Emotion, type Segment } from "../../../server/src/talk";
+import { EMOTIONS, type Bubble, type Emotion, type Segment } from "../../../server/src/talk";
 import { pack } from "../pack";
 
 export { EMOTIONS };
-export type { Emotion, Segment };
+export type { Bubble, Emotion, Segment };
 
 export type Turn = {
   id: number;
@@ -23,9 +23,18 @@ export type Turn = {
   createdAt: string;
   dispatched: boolean;
   segments: Segment[] | null;
+  /** 多条气泡（seq/moreComing）；旧记录为 null，按单条处理。 */
+  bubbles: Bubble[] | null;
+  moreComing: boolean;
   repliedAt: string | null;
   error: string | null;
 };
+
+/** 一轮的气泡列表：新记录用 bubbles，旧记录把 segments 当单条。 */
+export function bubblesOf(turn: Pick<Turn, "bubbles" | "segments">): Bubble[] {
+  if (turn.bubbles?.length) return [...turn.bubbles].sort((a, b) => a.seq - b.seq);
+  return turn.segments?.length ? [{ seq: 1, moreComing: false, segments: turn.segments }] : [];
+}
 
 export type Mood = "idle" | "waiting" | "speaking";
 
@@ -55,6 +64,8 @@ export type TalkState = {
 
 const POLL_REPLY = 1_000;
 const REPLY_TIMEOUT = 120_000;
+const MORE_TIMEOUT = 90_000; // 第一条到了之后，补条最久再等这么久；超时就停在已播的气泡，不报错
+const BUBBLE_GAP = 700; // 两条气泡之间的停顿，像她想起来接着说
 const RESUME_WITHIN = 3 * 60_000; // 打开页面时还没到的回复，若在这么久内发出就继续等
 const REOPEN_AFTER = 30 * 60_000; // 页面被宿主保活时，离开超过这么久回来，重新问服务端要不要新开场
 const LAST_SEEN_KEY = pack.storageKeys.lastSeen; // 上次还在这个空间里的时间，估离开了多久
@@ -256,7 +267,7 @@ class TalkStore {
       return;
     }
     const last = this.state.turns.at(-1);
-    const due = last && last.kind !== "opening" && last.dispatched && !last.segments;
+    const due = last && last.kind !== "opening" && last.dispatched && (!last.segments || last.moreComing);
     if (due && this.state.mood === "idle" && Date.now() - Date.parse(last.createdAt) < RESUME_WITHIN) {
       // 上次的话角色还没回完，先接上那一句，不另开场。
       const live = this.begin();
@@ -286,31 +297,46 @@ class TalkStore {
         await this.restoreLastTurn(forceReplay);
         return;
       }
-      if (opening.segments) {
-        await this.saySegments(opening.segments as Segment[], null);
-        await this.refreshTurns();
-        return;
-      }
-      if (!opening.dispatched) {
+      if (!opening.dispatched && !opening.segments) {
         this.openingFallback();
         return;
       }
       this.set({ mood: "waiting", waitingFor: "opening", emotion: "neutral", lines: [], notice: null });
-      const deadline = Date.now() + REPLY_TIMEOUT;
+      // 开场也走多条气泡：逐条轮询到、逐条播放，补条接着播；
+      // 等待态保持到末条（moreComing 为 false）或超时。
+      let current = opening;
+      const played = new Set<number>();
+      let deadline = Date.now() + REPLY_TIMEOUT;
       while (Date.now() < deadline) {
-        await sleep(POLL_REPLY);
-        const result = await api.getOpening({ openingId: opening.id }).catch(() => null);
-        if (!result?.opening) continue;
-        if (result.opening.segments) {
+        const bubbles = bubblesOf(current as Pick<Turn, "bubbles" | "segments">);
+        for (const bubble of bubbles) {
+          if (played.has(bubble.seq)) continue;
+          played.add(bubble.seq);
+          await this.playBubble(bubble.segments, null, live);
           if (!live()) return;
-          await this.saySegments(result.opening.segments as Segment[], null);
+          deadline = Date.now() + MORE_TIMEOUT;
+        }
+        if (bubbles.length && !current.moreComing) {
+          this.finishSpeaking();
           await this.refreshTurns();
           return;
         }
+        if (played.size && current.moreComing) {
+          this.set({ mood: "waiting", waitingFor: "opening", emotion: "thinking" });
+        }
+        if (current.error && !bubbles.length) break;
+        await sleep(POLL_REPLY);
+        const result = await api.getOpening({ openingId: opening.id }).catch(() => null);
         if (!live()) return;
-        if (result.opening.error) break;
+        if (result?.opening) current = result.opening;
       }
-      if (live()) this.openingFallback();
+      if (!live()) return;
+      if (played.size) {
+        this.finishSpeaking();
+        await this.refreshTurns();
+      } else {
+        this.openingFallback();
+      }
     } catch {
       if (live()) this.openingFallback();
     }
@@ -335,23 +361,24 @@ class TalkStore {
     );
     const awaySince = this.lastSeenAt ?? lastActivity;
     if (!forceReplay && Date.now() - awaySince < REPLAY_MIN_GAP) {
-      this.showLastSegment(turn.segments);
+      this.showLastBubble(turn);
       return;
     }
     await this.say(turn);
   }
 
-  /** 不播放：整段全文直接留在气泡里，表情先停在最后一句，
+  /** 不播放：最后一号气泡全文直接留在气泡里，表情先停在最后一句，
    *  片刻后同样回落到平静，不一直卡在那张脸上。 */
-  private showLastSegment(segments: Segment[]) {
-    const last = segments.at(-1);
-    if (!last) return;
+  private showLastBubble(turn: Turn) {
+    const bubble = bubblesOf(turn).at(-1);
+    const last = bubble?.segments.at(-1);
+    if (!bubble || !last) return;
     this.set({
       mood: "idle",
       waitingFor: null,
       speakingTurn: null,
       emotion: last.emotion,
-      lines: segments.map((seg) => seg.text),
+      lines: bubble.segments.map((seg) => seg.text),
       notice: null,
     });
     this.scheduleRest();
@@ -368,7 +395,7 @@ class TalkStore {
     // 生成失败：聊过就停在角色上一轮的最后一句，只有从没说过话才用档案里那句兜底。
     const turn = [...this.state.turns].reverse().find((t) => t.segments && t.segments.length > 0);
     if (turn?.segments) {
-      this.showLastSegment(turn.segments);
+      this.showLastBubble(turn);
       return;
     }
     this.set({
@@ -399,21 +426,40 @@ class TalkStore {
   }
 
   private async waitForReply(turnId: number, live: () => boolean) {
-    const deadline = Date.now() + REPLY_TIMEOUT;
+    // 多条气泡：逐条轮询到、逐条播放，补条接着播；等待态保持到
+    // 末条（moreComing 为 false）或超时。第一条迟迟不来才算失败；
+    // 补条超时就停在已播的气泡上，不报错、不清掉她说过的话。
+    const played = new Set<number>();
+    let deadline = Date.now() + REPLY_TIMEOUT;
     while (Date.now() < deadline) {
-      await sleep(POLL_REPLY);
       const reply = await api.getTurn({ turnId }).catch(() => null); // 漏掉一次轮询就再问
       if (!live()) return;
-      if (!reply) continue;
-      const turn = reply.turn as Turn | null;
-      if (!turn) break;
-      if (turn.segments) {
+      const turn = reply?.turn as Turn | null | undefined;
+      if (turn) {
         this.putTurn(turn);
-        await this.say(turn);
-        return;
+        const bubbles = bubblesOf(turn);
+        for (const bubble of bubbles) {
+          if (played.has(bubble.seq)) continue;
+          played.add(bubble.seq);
+          await this.playBubble(bubble.segments, turnId, live);
+          if (!live()) return;
+          deadline = Date.now() + MORE_TIMEOUT;
+        }
+        if (bubbles.length && !turn.moreComing) {
+          this.finishSpeaking();
+          return;
+        }
+        if (played.size && turn.moreComing) {
+          // 补条在途：上一条留在气泡里，表情转思考，等待态保持。
+          this.set({ mood: "waiting", waitingFor: "reply", emotion: "thinking" });
+        }
       }
+      await sleep(POLL_REPLY);
+      if (!live()) return;
     }
-    if (live()) this.fail(pack.copy.replyTimeout);
+    if (!live()) return;
+    if (played.size) this.finishSpeaking();
+    else this.fail(pack.copy.replyTimeout);
   }
 
   /** 把一轮旧回复再逐句呈现一遍。 */
@@ -446,14 +492,25 @@ class TalkStore {
 
   // ----- 逐句呈现回复 -----
 
+  /** 重播/恢复一轮：气泡逐条播，每条逐句累积，条间停顿一下。 */
   private async say(turn: Turn) {
-    await this.saySegments(turn.segments ?? [], turn.id);
+    const live = this.begin();
+    const bubbles = bubblesOf(turn);
+    for (const [i, bubble] of bubbles.entries()) {
+      if (i > 0) await sleep(BUBBLE_GAP);
+      if (!live()) return;
+      await this.playBubble(bubble.segments, turn.id, live);
+      if (!live()) return;
+    }
+    if (live()) this.finishSpeaking();
   }
 
-  private async saySegments(segments: Segment[], turnId: number | null) {
-    const live = this.begin();
-    // 累积呈现：每句接在已呈现的句子后面追加，整段都留在气泡里；
-    // 表情随当前正在呈现的这句切换。
+  /**
+   * 播一条气泡：句子逐句追加、整条都留在气泡里，表情随当前句
+   * 切换；新一条气泡从空泡开始（上一条留在历史里）。播完不停
+   * 表情——收尾（回落平静）由 finishSpeaking 在末条后做。
+   */
+  private async playBubble(segments: Segment[], turnId: number | null, live: () => boolean) {
     const shown: string[] = [];
     for (const segment of segments) {
       if (!live()) return;
@@ -469,12 +526,12 @@ class TalkStore {
       await sleep(readingTime(segment.text));
       if (!live()) return;
     }
-    // 播完气泡里是整段全文；表情在最后一句停留片刻，再慢慢
-    // 回落到平静，文字保持不变。最后一句本就是平静则无动作。
-    if (live()) {
-      this.set({ mood: "idle", waitingFor: null, speakingTurn: null });
-      this.scheduleRest();
-    }
+  }
+
+  /** 末条播完：气泡里是最后一号气泡全文，表情停留片刻再回落平静。 */
+  private finishSpeaking() {
+    this.set({ mood: "idle", waitingFor: null, speakingTurn: null });
+    this.scheduleRest();
   }
 
   private rest() {

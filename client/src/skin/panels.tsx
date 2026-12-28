@@ -4,7 +4,7 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { api } from "../api";
 import { faceOf, pack } from "../pack";
-import { talk, useTalk, type TalkState, type Turn } from "../core/talk";
+import { bubblesOf, talk, useTalk, type TalkState, type Turn } from "../core/talk";
 import { ICONS } from "./icons";
 import { SCENE_CHOICES, type SceneChoice } from "./scene";
 
@@ -56,7 +56,9 @@ function Reply({
     <div className="reply">
       <span className="face" aria-hidden="true"><img src={faceOf(turn.segments[0]?.emotion ?? "neutral")} alt="" /></span>
       <div>
-        <p>{turn.segments.map((s) => s.text).join("")}</p>
+        {bubblesOf(turn).map((bubble) => (
+          <p key={bubble.seq}>{bubble.segments.map((seg) => seg.text).join("")}</p>
+        ))}
         {/* 重播先关掉历史面板再播放，看角色本人演（与 worldsim
             聊聊的交谈记录一致）；播放中再打开面板，按钮是停止。 */}
         <button
@@ -114,6 +116,8 @@ type Shared = {
   backgroundSyncedAt: string | null;
   backgroundSections: string[];
   backgroundChars: number;
+  backgroundCoreChars: number;
+  backgroundIndexChars: number;
 };
 
 function syncedLabel(iso: string): string {
@@ -183,7 +187,7 @@ export function MemoryPanel({ onClose }: { onClose: () => void }) {
           {shared?.lastSyncedAt && `上次更新 ${syncedLabel(shared.lastSyncedAt)}。`}
           {shared &&
             (shared.backgroundSyncedAt
-              ? `背景文件 ${syncedLabel(shared.backgroundSyncedAt)} 同步（${shared.backgroundSections.length ? `${shared.backgroundSections.join("、")}，` : ""}约 ${shared.backgroundChars} 字）。`
+              ? `背景文件 ${syncedLabel(shared.backgroundSyncedAt)} 同步（${shared.backgroundSections.length ? `${shared.backgroundSections.join("、")}，` : ""}约 ${shared.backgroundChars} 字${shared.backgroundCoreChars ? `；常驻核心约 ${shared.backgroundCoreChars} 字、目录索引约 ${shared.backgroundIndexChars} 字，聊天先凭核心接话、需要时按索引调取` : "；常驻核心还没生成，下次更新时带上"}）。`
               : "背景文件还没同步过来，下次更新时带上。")}
         </p>
         {note && (

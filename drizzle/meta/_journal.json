@@ -43,6 +43,13 @@
       "when": 1798242656258,
       "tag": "0007_add_shared_memories",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "6",
+      "when": 1798461142725,
+      "tag": "0008_add_reply_bubbles",
+      "breakpoints": true
     }
   ]
 }

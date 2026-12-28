@@ -13,8 +13,14 @@ export const turns = sqliteTable("turns", {
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
   // spawnTask 接下任务后为 1。
   dispatched: integer("dispatched").notNull().default(0),
-  // [{ emotion, text }] 的 JSON，一句一个元素，来自 saveReply。
+  // [{ emotion, text }] 的 JSON，一句一个元素，来自 saveReply；
+  // 多条气泡时是全部气泡按 seq 拼平的全文（历史/搜索用）。
   segments: text("segments"),
+  // 多条气泡协议：[{ seq, moreComing, segments }] 的 JSON，同一轮
+  // 先轻量回复一条、需要深入时再补一条；旧记录为 null（单条）。
+  bubbles: text("bubbles"),
+  // 最后一号气泡说后面还有补条时为 1，页面等待态保持到末条或超时。
+  moreComing: integer("more_coming").notNull().default(0),
   repliedAt: integer("replied_at", { mode: "timestamp_ms" }),
   error: text("error"),
 });
@@ -28,6 +34,9 @@ export const openings = sqliteTable("openings", {
   timezone: text("timezone"),
   dispatched: integer("dispatched").notNull().default(0),
   segments: text("segments"),
+  // 开场同样走多条气泡协议（seq/moreComing），见 turns.bubbles。
+  bubbles: text("bubbles"),
+  moreComing: integer("more_coming").notNull().default(0),
   repliedAt: integer("replied_at", { mode: "timestamp_ms" }),
   error: text("error"),
 });
@@ -62,8 +71,12 @@ export const sharedMemories = sqliteTable("shared_memories", {
  * 文件，background_file_synced_at 是上次同步时刻；空间只存这一
  * 份、整份进上下文，不认识里面有哪些节，加材料改同步即可）。
  * 旧键 sync_bundle / memory_file 只在还没有 background_file 时被
- * 读出来拼成一份用，下一次同步落存时清掉。背景文件和
- * shared_memories 的近况提炼并存，开场和聊天提示都带。
+ * 读出来拼成一份用，下一次同步落存时清掉。双系统聊天：整份背景
+ * 只作按需取段的源（fetchBackground），开场和聊天提示常驻的是
+ * 同步时预生成的精简核心（background_core：身份语气/档案要点与
+ * 共识要点，background_core_archive_hash 记生成时的档案指纹，
+ * 档案改过就失效回落全档案）加背景目录索引（background_index），
+ * 近况提要取 shared_memories。
  */
 export const settings = sqliteTable("settings", {
   key: text("key").primaryKey(),
