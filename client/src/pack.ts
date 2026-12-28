@@ -1,0 +1,89 @@
+// 角色包接缝（客户端）：皮肤与对话核心只认这里的契约，不写死任何
+// 角色。表情集、构图参数、设定图、界面文案（名字/代词相关）、主题
+// 色板全部在角色包里（character-pack/）；换角色
+// = 换一个包，本文件末尾的绑定是唯一需要改的一行。服务端的对应
+// 接缝在 server/src/pack.ts。完整清单见根目录 CHARACTER-PACK.md。
+import type { ChatFraming } from "./chat/ChatPerson";
+import type { Emotion } from "../../server/src/talk";
+import type { CharacterIdentity } from "../../server/src/pack";
+
+export type { CharacterIdentity };
+
+/** 界面文案：凡是带角色名字/代词/场景说法的，都在角色包里。 */
+export type ClientCopy = {
+  /** 顶栏状态：说话中 / 刚开口 / 等回复 / 待机。 */
+  status: { speaking: string; opening: string; waiting: string; idle: string };
+  /** 三个面板的入口名（也是面板标题）。 */
+  panelLabels: { log: string; memory: string; settings: string };
+  /** 等回复时的占位与气泡 aria，如「她在想」。 */
+  thinking: string;
+  /** 停止播放按钮的 aria。 */
+  stopLabel: string;
+  /** 输入框占位模板（{{name}}）。 */
+  composerPlaceholder: string;
+  /** 输入框 aria 模板（{{name}}）。 */
+  composerAria: string;
+  /** 历史面板空状态。 */
+  logEmpty: string;
+  /** 历史里还没回复的那句。 */
+  replyMissing: string;
+  /** 历史里没递到的那句（{{error}}）。 */
+  replyFailed: string;
+  /** 记忆面板：共享近况一节的标题。 */
+  memorySharedHeading: string;
+  /** 记忆面板：共享近况一节的说明。 */
+  memorySharedHint: string;
+  /** 记忆面板：近况还没同步时的提示。 */
+  memorySharedEmpty: string;
+  /** 记忆面板：聊着记住的一节标题。 */
+  memoryOwnHeading: string;
+  /** 记忆面板：还没记住任何事时的提示（{{name}}）。 */
+  memoryOwnEmpty: string;
+  /** 记忆条目的忘掉按钮。 */
+  forgetLabel: string;
+  /** 档案页的说明。 */
+  archiveIntro: string;
+  /** 设置里档案入口的说明。 */
+  settingsArchiveDesc: string;
+  /** 设置里时段光一节的标题与说明。 */
+  sceneLabel: string;
+  sceneDesc: string;
+  /** 设置里清空记录的说明。 */
+  clearHistoryDesc: string;
+  /** 回复一直没到时的提示。 */
+  replyTimeout: string;
+  /** 从没说过话、开场生成失败时的兜底句（与服务端包一致）。 */
+  fallbackGreeting: string;
+  /** 小组件还没读到记录时显示的招呼（档案开场白）。 */
+  widgetGreeting: string;
+};
+
+/** 客户端角色包：页面用到的全部角色专属内容。 */
+export type ClientCharacterPack = {
+  identity: CharacterIdentity;
+  /** 十种表情素材（同一基准图只改面部）。 */
+  faces: Record<Emotion, string>;
+  /** 闭眼帧：眨眼时只把眼部区域叠到当前表情上。 */
+  closedFace: string;
+  /** 构图参数：素材比例、脸心锚定、眨眼眼位、分带偏移。 */
+  framing: ChatFraming;
+  /** 设定图（档案页页首，点开看全图）；没有设定图的角色为 null。 */
+  settingSheet: { src: string; alt: string; caption: string; openLabel: string } | null;
+  copy: ClientCopy;
+  /** 主题色板 CSS（时段 token、底图取景、头像裁切），皮肤样式引用它。 */
+  themeCss: string;
+  /** 浏览器本地存储键（沿用旧键，换包时按角色区分）。 */
+  storageKeys: { scene: string; lastSeen: string; lastUnload: string };
+  /** 主屏小组件的底色、字色、头像光圈与裁切位置。 */
+  widget: { background: string; color: string; ring: string; cropPosition: string };
+};
+
+// 当前装的角色包。换角色只改这一行（和服务端 pack.ts 的对应绑定）。
+import { qingheClientPack } from "./character-pack/index";
+
+export const pack: ClientCharacterPack = qingheClientPack;
+
+/** 某个表情的素材图；未知表情回落到平静。 */
+export function faceOf(emotion: string): string {
+  return pack.faces[emotion as Emotion] ?? pack.faces.neutral;
+}

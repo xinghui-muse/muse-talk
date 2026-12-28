@@ -1,0 +1,129 @@
+// 角色包接缝（服务端）：空间代码只认这里的契约，不写死任何角色。
+// 名字、代词、默认档案、场景文案、提示文案、同步文案全部在角色包
+// 里（character-pack/）；换角色 = 换一个包，
+// 本文件末尾的绑定是唯一需要改的一行。客户端的对应接缝在
+// client/src/pack.ts。完整清单与换包方法见根目录 CHARACTER-PACK.md。
+
+/** 角色档案的形状：分章、每章若干字段，字段 id 在各章之间唯一。 */
+export type ArchiveField = { id: string; label: string; text: string };
+export type ArchiveSection = { id: string; title: string; fields: ArchiveField[] };
+export type ArchiveValues = Record<string, string>;
+
+/** 角色的身份与称呼：页面、提示、动作说明都从这里取，不写死。 */
+export type CharacterIdentity = {
+  /** 包的稳定标识，如 "qinghe"。 */
+  id: string;
+  /** 角色名（档案姓名栏可改，这里是包的默认名）。 */
+  name: string;
+  /** 空间标题，如「和某人聊天」。 */
+  title: string;
+  /** 角色自称。 */
+  firstPerson: string;
+  /** 角色称呼对方的方式。 */
+  userName: string;
+  /** 第三人称代词，如「她」。 */
+  pronoun: string;
+};
+
+/** 一天里某个时段的场景：时段名与此刻房间的样子，进开场/回复提示。 */
+export type SceneMoment = {
+  /** 起始小时（含）。 */
+  from: number;
+  /** 结束小时（不含）；跨午夜的时段 to 可超过 24（如 23→29 表示到凌晨 5 点）。 */
+  to: number;
+  period: string;
+  room: string;
+};
+
+/**
+ * 给回复 agent 的提示文案：空间代码负责拼装顺序与结构，角色专属的
+ * 说法（场景、性子、作息、与 Muse 的关系等）都在这些模板里。
+ * 模板占位符写作 {{name}}、{{title}} 等，由 fillTemplate 填充。
+ */
+export type PromptCopy = {
+  /** 回复提示第一段（带场景）。 */
+  replyIntro: string;
+  /** 有本地时间时的场景句。 */
+  replyScene: string;
+  /** 场景句里「上一轮」后缀。 */
+  replyLastSuffix: string;
+  /** 没有本地时间时的场景句。 */
+  replySceneFallback: string;
+  /** 档案段的引言（回复用）。 */
+  archiveIntro: string;
+  /** 档案段的引言（开场用）。 */
+  archiveIntroOpening: string;
+  /** 背景文件段的标题。 */
+  backgroundHeading: string;
+  /** 背景文件还没同步过来时的占位。 */
+  backgroundMissing: string;
+  /** 背景文件段的说明（文件原文跟在后面）。 */
+  backgroundIntro: string;
+  /** 「记得的事」段标题。 */
+  memoriesHeading: string;
+  /** 回复任务第 1 件（逐句送回）。 */
+  replyTask: string;
+  /** 对方让查资料/办事时的指路句。 */
+  redirectLine: string;
+  /** 开场提示的开头两段（场景、作息、性子）。 */
+  openingIntro: string;
+  /** 开场里「上次互动」后缀。 */
+  openingLastSuffix: string;
+  /** 重逢开场的写法。 */
+  openingRelationReturning: string;
+  /** 初见开场的写法。 */
+  openingRelationFirst: string;
+  /** 「上几次开场」段标题。 */
+  previousOpeningsHeading: string;
+  /** 「上几次开场」段后的提醒。 */
+  previousOpeningsNote: string;
+  /** 开场任务（逐句送回）。 */
+  openingTask: string;
+};
+
+/** 共享记忆同步的文案：同步提示整份模板与相关动作说明。 */
+export type SyncCopy = {
+  /** 同步任务提示整份模板（{{title}}、{{name}}、{{previous}}）。 */
+  prompt: string;
+  /** 背景文件拼装时的文件头。 */
+  backgroundHeader: string;
+  /** getSharedMemory 动作说明。 */
+  getSharedDescription: string;
+  /** refreshSharedMemory 动作说明。 */
+  refreshDescription: string;
+  /** syncSharedMemory 动作说明。 */
+  syncSharedDescription: string;
+  /** syncBackgroundFile 动作说明。 */
+  syncBackgroundDescription: string;
+};
+
+/** 服务端角色包：空间服务端用到的全部角色专属内容。 */
+export type ServerCharacterPack = {
+  identity: CharacterIdentity;
+  /** 默认档案（用户改过的版本存 settings，恢复默认回到这一版）。 */
+  defaultArchive: ArchiveSection[];
+  /** 档案姓名栏为空时的兜底名。 */
+  fallbackName: string;
+  /** 档案开场白为空、且从没说过话时的兜底句。 */
+  fallbackGreeting: string;
+  /** 一天各时段的场景，按顺序匹配。 */
+  moments: SceneMoment[];
+  prompt: PromptCopy;
+  sync: SyncCopy;
+  /** 派任务失败时给用户看的话。 */
+  dispatchFailed: string;
+  /** startOpening 动作说明（带代词）。 */
+  startOpeningDescription: string;
+  /** clearHistory 动作说明（带代词与名字）。 */
+  clearHistoryDescription: string;
+};
+
+/** 把模板里的 {{key}} 换成 vars[key]；没给的占位符原样保留。 */
+export function fillTemplate(template: string, vars: Record<string, string>): string {
+  return template.replace(/\{\{(\w+)\}\}/g, (whole, key: string) => vars[key] ?? whole);
+}
+
+// 当前装的角色包。换角色只改这一行（和客户端 pack.ts 的对应绑定）。
+import { qinghePack } from "./character-pack/index";
+
+export const pack: ServerCharacterPack = qinghePack;
