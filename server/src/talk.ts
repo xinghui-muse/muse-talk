@@ -259,9 +259,17 @@ export function replyPrompt(args: {
    * merge 是她响应播放时把原请求与积压合并重发，priorResponses
    * 是她这一轮已经说出口的应答；stopped 是短应答播完对方没再
    * 输入、告诉她用户停下来了。seqStart 是这次响应气泡的起始
-   * 编号。缺省按 first、seq 从 1 起（旧调用）。
+   * 编号。interrupted 是被对方开口打断的回复：spoken 是实际
+   * 呈现过、他听见的部分，unheard 是没播到的尾巴、他没听见，
+   * 不能当作他已经知道。缺省按 first、seq 从 1 起（旧调用）。
    */
-  dispatch?: { kind: DispatchKind; priorResponses: string[]; seqStart: number; stoppedAgain?: boolean };
+  dispatch?: {
+    kind: DispatchKind;
+    priorResponses: string[];
+    seqStart: number;
+    stoppedAgain?: boolean;
+    interrupted?: { spoken: string; unheard: string }[];
+  };
   history: PastTurn[];
   memories: string[];
   /** 常驻核心、背景目录索引与近况提要（双系统聊天）。 */
@@ -302,17 +310,32 @@ export function replyPrompt(args: {
   const priorText = prior.length
     ? `\n你这一轮已经这样应过他（已经说出口了）：\n${prior.map((text) => `${name}：${quote(text)}`).join("\n")}`
     : "";
+  // 被开口打断的回复：只有实际呈现过的部分算说出口，没播的
+  // 尾巴他没听见，标明边界，不能整段当他已经知道。
+  const interrupted = (dispatch.interrupted ?? []).filter((note) => note.unheard.trim());
+  const interruptedText = interrupted.length
+    ? `\n${interrupted
+        .map((note) =>
+          note.spoken.trim()
+            ? `你刚才说到「${quote(note.spoken)}」就被他开口打断了，后面的「${quote(note.unheard)}」他没听见。`
+            : `你刚才那条回复还没来得及说出口就被他开口打断了，「${quote(note.unheard)}」他没听见。`,
+        )
+        .join("\n")}不要把没听见的部分当作他已经知道的；如果还要说，自然地重新带出来，不要假装已经说完，也不用解释打断这件事。`
+    : "";
   let thisTurn: string;
   if (dispatch.kind === "merge") {
-    thisTurn = `前面派给你的只是他还没说完的半句，你当时已经应过他。现在把原来的话和后来积压的话合并，这才是他完整说的话（到目前为止），按先后顺序共 ${userTexts.length} 段：\n${numbered}${priorText}\n这几段可能是一句话拆开说的，连起来理解成完整意思。已经说出口的承接不重复，只接还没被接住的；前后有矛盾、改口或补充的，以最新说的为准。\n${listeningNote}`;
+    const lead = interrupted.length
+      ? "他刚才开口打断了你，并接着说了新的一段。现在把这一轮的话合并，这才是他完整说的话（到目前为止）"
+      : "前面派给你的只是他还没说完的半句，你当时已经应过他。现在把原来的话和后来积压的话合并，这才是他完整说的话（到目前为止）";
+    thisTurn = `${lead}，按先后顺序共 ${userTexts.length} 段：\n${numbered}${priorText}${interruptedText}\n这几段可能是一句话拆开说的，连起来理解成完整意思。已经说出口的承接不重复，只接还没被接住的；前后有矛盾、改口或补充的，以最新说的为准。\n${listeningNote}`;
   } else if (dispatch.kind === "stopped") {
     thisTurn = dispatch.stoppedAgain
-      ? `用户停下来了。他这一轮说的话，按先后顺序共 ${userTexts.length} 段：\n${numbered}${priorText}\n这次请正式回复他已经说的话，不要再带<我在听>标记。已经说出口的承接不重复，只接还没被接住的；前后有矛盾、改口或补充的，以最新说的为准。`
-      : `用户停下来了。他这一轮说的话，按先后顺序共 ${userTexts.length} 段：\n${numbered}${priorText}\n请正式回复他已经说的话。已经说出口的承接不重复，只接还没被接住的；前后有矛盾、改口或补充的，以最新说的为准。\n${listeningNote}`;
+      ? `用户停下来了。他这一轮说的话，按先后顺序共 ${userTexts.length} 段：\n${numbered}${priorText}${interruptedText}\n这次请正式回复他已经说的话，不要再带<我在听>标记。已经说出口的承接不重复，只接还没被接住的；前后有矛盾、改口或补充的，以最新说的为准。`
+      : `用户停下来了。他这一轮说的话，按先后顺序共 ${userTexts.length} 段：\n${numbered}${priorText}${interruptedText}\n请正式回复他已经说的话。已经说出口的承接不重复，只接还没被接住的；前后有矛盾、改口或补充的，以最新说的为准。\n${listeningNote}`;
   } else if (userTexts.length > 1) {
-    thisTurn = `这是对方连着说的 ${userTexts.length} 段，按先后顺序：\n${numbered}\n这几段可能是一句话拆开说的，连起来理解成完整意思。\n${listeningNote}`;
+    thisTurn = `这是对方连着说的 ${userTexts.length} 段，按先后顺序：\n${numbered}${interruptedText}\n这几段可能是一句话拆开说的，连起来理解成完整意思。\n${listeningNote}`;
   } else {
-    thisTurn = `${character.userName}：${quote(args.userText)}\n${listeningNote}`;
+    thisTurn = `${character.userName}：${quote(args.userText)}${interruptedText}\n${listeningNote}`;
   }
 
   return `${fillTemplate(pack.prompt.replyIntro, { title: character.title, name, scene })}

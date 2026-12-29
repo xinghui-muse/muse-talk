@@ -16,7 +16,13 @@
 // 堆积、不发。她的响应开始播放的同时，把原请求文字与积压
 // 文字合并、带上她的响应文字再次派给她，说明前面是还没说完
 // 的半句、这才是用户完整说的话；之后同理，每次响应播放时
-// 合并堆积重发，直到正式回复且无积压。每次派发提示都带两
+// 合并堆积重发，直到正式回复且无积压。正式回复（或开场、
+// 重播）播放时用户开口发来新段，就打断让位：取消当前与排队
+// 的正式气泡、停掉语音，累积段落立刻走同样的合并派发，不等
+// 播完；短应答播放时不打断，照旧堆积、播完合并。下一条响应
+// 已在生成时只停当前播放，新段堆积，生成中的响应开始播放时
+// 照旧合并。被打断的回复只有实际呈现过的部分算说出口，没播
+// 的尾巴在派发时标明用户没听见。每次派发提示都带两
 // 句：「如果用户的句子不全，可能话还没说完。如果你认为他
 // 还没说完想继续听，可以简短应答并带<我在听>标记。」说完
 // 没有、要不要继续听由她自己判断，不替她做决定。带标记的是
@@ -166,6 +172,14 @@ type RoundLine = { id: number; text: string; sentAt: number };
 type DispatchKind = "first" | "merge" | "stopped";
 
 /**
+ * 一次被用户开口打断的回复：spoken 是实际呈现过（字幕出现过）
+ * 的部分，算已经说出口；unheard 是没播到的尾巴，用户没听见，
+ * 派发时标明给她，不能当作他已经知道。开场被打断也记成一条，
+ * 随下一派发带上（开场全文在历史里，靠这条划清听见的边界）。
+ */
+type InterruptedNote = { spoken: string; unheard: string };
+
+/**
  * 一次派发：把这一轮到目前为止的全部段落派给她生成一次响应。
  * 生成期间新段堆积不发；响应开始播放时若有积压，合并重发
  * 下一次（生成与播放重叠，同一时间只有一个生成在跑）。
@@ -193,8 +207,20 @@ type Attempt = {
   listening: boolean | null;
   /** 响应全文（标记已摘），合并重发时带给她。 */
   responseText: string;
-  /** 响应已记进 round.responses，不重复记。 */
+  /** 实际呈现过的句子拼成的文本（字幕出现过才算）；被打断时
+   *  只有这部分算说出口，responseText 里剩下的尾巴他没听见。 */
+  presentedText: string;
+  /** 响应已记进 round.responses，不重复记；记在哪一位，被打断
+   *  后要把那一位改成实际呈现的部分。 */
   responseRecorded: boolean;
+  responseIndex: number | null;
+  /** 被用户开口打断：当前与排队的气泡已取消，后面到的补条也
+   *  不再呈现；生成完把没播的尾巴记成 InterruptedNote。 */
+  interrupted: boolean;
+  interruptedNoteFinalized: boolean;
+  /** 这次派发带上的打断说明（派发时从 round 取走）；派发失败
+   *  时还回去，下一派发再带。 */
+  interruptedNotes: InterruptedNote[];
   /** 用户停了朗读/删了这一轮：后面到的只记历史、不再呈现、不再派发。 */
   playbackStopped: boolean;
   failed: boolean;
@@ -214,8 +240,16 @@ type Round = {
   clearedCount: number;
   /** 最近一次派发包含到第几行；之后的行是还没派的积压。 */
   dispatchedCount: number;
-  /** 她这一轮已经说出口的响应，合并重发时带上。 */
+  /** 她这一轮已经说出口的响应，合并重发时带上。被打断的正式
+   *  回复只记实际呈现的部分，没播的尾巴走 pendingInterrupted。 */
   responses: string[];
+  /** 还没随派发带出去的打断说明；下一次派发时取走带上。生成
+   *  中的响应还没开始播放、或开场尾巴还没生成完时先攒在这里。 */
+  pendingInterrupted: InterruptedNote[];
+  /** 刚打断过播放：下一次派发时她说到一半的气泡留在画面上
+   *  （句末小点），不清空成等待小点——回声过滤也靠它认她的
+   *  话。派发时消费。 */
+  holdLinesForDispatch: boolean;
   /** 下一次响应气泡的起始编号。 */
   nextSeq: number;
   /** 最近一次派发；还没有派过为 null。 */
@@ -240,6 +274,8 @@ type PlayJob = {
   group: string;
   segments: Segment[];
   turnId: number | null;
+  /** 开场气泡属于哪次开场；被打断时对上全文算没听见的尾巴。 */
+  openingId?: number;
   voiceKey: string;
   trace?: VoiceTraceContext;
   /** 回复气泡属于哪次派发：播放开始/播完的时机驱动合并重发与清行。 */
@@ -264,6 +300,9 @@ type PersistedRound = {
   clearedCount: number;
   dispatchedCount: number;
   responses: string[];
+  /** 还没随派发带出去的打断说明；旧存档没有，读成空。 */
+  pendingInterrupted?: InterruptedNote[];
+  holdLinesForDispatch?: boolean;
   nextSeq: number;
   pendingStopped: boolean;
   stoppedAttempts: number;
@@ -276,6 +315,9 @@ type PersistedRound = {
     playbackDone: boolean;
     listening: boolean | null;
     responseText: string;
+    /** 实际呈现过的部分与是否已被打断；旧存档没有，读成空/否。 */
+    presentedText?: string;
+    interrupted?: boolean;
   } | null;
 };
 
@@ -311,6 +353,13 @@ function loadPersistedRound(): PersistedRound | null {
       clearedCount: typeof p.clearedCount === "number" ? p.clearedCount : 0,
       dispatchedCount: typeof p.dispatchedCount === "number" ? p.dispatchedCount : 0,
       responses: Array.isArray(p.responses) ? p.responses.filter((t): t is string => typeof t === "string") : [],
+      pendingInterrupted: Array.isArray(p.pendingInterrupted)
+        ? p.pendingInterrupted.filter(
+            (n): n is InterruptedNote =>
+              !!n && typeof n === "object" && typeof n.spoken === "string" && typeof n.unheard === "string",
+          )
+        : [],
+      holdLinesForDispatch: p.holdLinesForDispatch === true,
       nextSeq: typeof p.nextSeq === "number" ? p.nextSeq : 1,
       pendingStopped: p.pendingStopped === true,
       stoppedAttempts: typeof p.stoppedAttempts === "number" ? p.stoppedAttempts : 0,
@@ -325,6 +374,8 @@ function loadPersistedRound(): PersistedRound | null {
               playbackDone: p.attempt.playbackDone === true,
               listening: typeof p.attempt.listening === "boolean" ? p.attempt.listening : null,
               responseText: typeof p.attempt.responseText === "string" ? p.attempt.responseText : "",
+              presentedText: typeof p.attempt.presentedText === "string" ? p.attempt.presentedText : "",
+              interrupted: p.attempt.interrupted === true,
             }
           : null,
     };
@@ -358,6 +409,14 @@ class TalkStore {
    *  回复的上下文包含开场。 */
   private openingGenerating = false;
   private openingPlaybackStopped = false;
+  /** 这次开场已知的全文与实际呈现过的部分：被打断时算没听见
+   *  的尾巴。全文随气泡到达更新，生成完就是整段开场。 */
+  private openingId: number | null = null;
+  private openingText = "";
+  private openingPresentedText = "";
+  /** 开场还在生成时被打断：尾巴还没生成完，先记下呈现到哪，
+   *  开场生成完再把打断说明补进这一轮、随派发带上。 */
+  private pendingOpeningInterrupt: { openingId: number; presentedText: string; round: Round } | null = null;
   /** 输入框里有正在打的字：短应答播完先不发「用户停下来了」，
    *  等字发出来合并、或删空了再发。 */
   private draftActive = false;
@@ -454,6 +513,8 @@ class TalkStore {
         clearedCount: round.clearedCount,
         dispatchedCount: round.dispatchedCount,
         responses: round.responses,
+        pendingInterrupted: round.pendingInterrupted,
+        holdLinesForDispatch: round.holdLinesForDispatch,
         nextSeq: round.nextSeq,
         pendingStopped: round.pendingStopped,
         stoppedAttempts: round.stoppedAttempts,
@@ -467,6 +528,8 @@ class TalkStore {
               playbackDone: attempt.playbackDone,
               listening: attempt.listening,
               responseText: attempt.responseText,
+              presentedText: attempt.presentedText,
+              interrupted: attempt.interrupted,
             }
           : null,
       };
@@ -662,6 +725,10 @@ class TalkStore {
         return;
       }
       if (!this.playingJob && !this.playQueue.length) sound.clearVoice();
+      this.openingId = opening.id;
+      this.openingText = "";
+      this.openingPresentedText = "";
+      this.pendingOpeningInterrupt = null;
       this.set({ mood: "waiting", waitingFor: "opening", emotion: "neutral", lines: [], notice: null });
       // 开场也走多条气泡：逐条轮询到、逐条入播放队列，补条接着
       // 播；等待态保持到末条（moreComing 为 false）或超时。生成
@@ -671,6 +738,9 @@ class TalkStore {
       let deadline = Date.now() + REPLY_TIMEOUT;
       while (Date.now() < deadline) {
         const bubbles = bubblesOf(current as Pick<Turn, "bubbles" | "segments">);
+        // 已知全文随气泡到达更新；被打断时没听见的尾巴按它算，
+        // 生成完这就是整段开场。
+        this.openingText = bubbles.flatMap((bubble) => bubble.segments.map((seg) => seg.text)).join("");
         // 已到的气泡全部句子先并行预热合成，下一条轮到时直接
         // 出声，不在气泡之间再等一轮合成。
         const seenAt = Date.now();
@@ -684,6 +754,7 @@ class TalkStore {
               group: `opening:${opening.id}`,
               segments: bubble.segments,
               turnId: null,
+              openingId: opening.id,
               voiceKey: `opening:${opening.id}:${bubble.seq}`,
               trace: {
                 label: `opening:${opening.id}:${bubble.seq}`,
@@ -708,6 +779,9 @@ class TalkStore {
       if (played.size) {
         await this.refreshTurns();
         if (epoch !== this.epoch) return;
+        // 生成期间被打断的开场：全文到齐了，把没听见的尾巴记
+        // 进这一轮，紧接着的合并派发就带上。
+        this.finalizePendingOpeningInterrupt();
         this.maybeDispatchRound();
         this.maybeFinish();
       } else {
@@ -799,6 +873,8 @@ class TalkStore {
       clearedCount: 0,
       dispatchedCount: 0,
       responses: [],
+      pendingInterrupted: [],
+      holdLinesForDispatch: false,
       nextSeq: 1,
       attempt: null,
       generating: null,
@@ -825,7 +901,12 @@ class TalkStore {
       jobsDone: 0,
       listening: null,
       responseText: "",
+      presentedText: "",
       responseRecorded: false,
+      responseIndex: null,
+      interrupted: false,
+      interruptedNoteFinalized: false,
+      interruptedNotes: [],
       playbackStopped: false,
       failed: false,
     };
@@ -847,6 +928,8 @@ class TalkStore {
     round.clearedCount = Math.min(persisted.clearedCount, persisted.texts.length);
     round.dispatchedCount = Math.min(persisted.dispatchedCount, persisted.texts.length);
     round.responses = persisted.responses;
+    round.pendingInterrupted = persisted.pendingInterrupted ?? [];
+    round.holdLinesForDispatch = persisted.holdLinesForDispatch === true;
     round.nextSeq = persisted.nextSeq;
     round.pendingStopped = persisted.pendingStopped;
     round.stoppedAttempts = persisted.stoppedAttempts;
@@ -894,13 +977,46 @@ class TalkStore {
       attempt.playbackDone = persisted.attempt.playbackDone;
       attempt.listening = persisted.attempt.listening;
       attempt.responseText = persisted.attempt.responseText;
+      attempt.presentedText = persisted.attempt.presentedText ?? "";
+      attempt.interrupted = persisted.attempt.interrupted === true;
       attempt.responseRecorded = attempt.generationDone && attempt.responseText.length > 0;
+      // 已记进 responses 的那一位：被打断后改写呈现部分靠它。
+      // 存档里 responses 最后一项就是这次响应（派发串行，后面
+      // 还没有下一次），生成完才记过。
+      attempt.responseIndex =
+        attempt.responseRecorded && round.responses.length ? round.responses.length - 1 : null;
       round.attempt = attempt;
       if (turn) this.syncAttemptFromTurn(attempt, turn);
+      if (attempt.interrupted && !attempt.generationDone && round.turnId !== null) {
+        // 离开前被打断、补条还没生成完：气泡不再呈现，接着等
+        // 生成完，尾巴记成打断说明后合并派发积压。
+        round.generating = attempt;
+        this.set({
+          mood: "waiting",
+          waitingFor: "reply",
+          emotion: "thinking",
+          lines: attempt.presentedText ? [attempt.presentedText] : [],
+          notice: null,
+        });
+        void this.pollAttempt(attempt, this.epoch, turn);
+        this.persistRound();
+        return true;
+      }
       if (attempt.playbackDone) {
         // 响应离开前已播完：全文留在气泡里，按播完的规则往下走
-        // （短应答发停下来了/合并积压，正式回复清行结束）。
-        if (turn?.segments) this.showLastBubble(turn);
+        // （短应答发停下来了/合并积压，正式回复清行结束）。被
+        // 打断的不全文呈现——没播的尾巴不能刷新一下就全亮出来，
+        // 只按播完的规则合并派发，打断说明随派发带上。
+        if (attempt.interrupted) {
+          this.finalizeInterruptedAttempt(attempt);
+          this.set({
+            mood: "waiting",
+            waitingFor: "reply",
+            emotion: "thinking",
+            lines: attempt.presentedText ? [attempt.presentedText] : [],
+            notice: null,
+          });
+        } else if (turn?.segments) this.showLastBubble(turn);
         this.transitionAfterPlayback(attempt);
         return true;
       }
@@ -941,9 +1057,12 @@ class TalkStore {
 
   /**
    * 用户说一段：第一段立刻派给她；她生成期间的新段在客户端
-   * 堆积、不发，响应开始播放时合并重发；响应播放期间的新段
-   * 同样堆积，播完合并。她正生成或朗读都不打断、不锁输入，
-   * 这段进用户气泡多行里，正式响应完才移除。
+   * 堆积、不发，响应开始播放时合并重发。正式回复播放期间开
+   * 口，就打断她让位，累积段落立刻合并派发，不等播完；短应
+   * 答播放期间的新段照旧堆积，播完合并。输入不锁，这段进用
+   * 户气泡多行里，正式响应完才移除。触发只认这一段定稿文字
+   * （语音识别的 final 段或打字发送），识别中的半句不打断，
+   * 回声过滤在皮肤层照旧先行。
    */
   send(text: string) {
     const userText = text.trim();
@@ -964,7 +1083,12 @@ class TalkStore {
       notice: null,
     });
     this.persistRound();
-    if (round.blocked) {
+    // 开口打断：正式回复/开场/重播正在播放或排队就让位。打断
+    // 本身可能已经走 transitionAfterPlayback 把累积段落合并派
+    // 出去了（下面 generating 检查会拦住重复派发）；下一条响应
+    // 已在生成时只停播放，这段堆积，等它开始播放时合并。
+    this.interruptPlaybackForSend(round);
+    if (round.blocked && !round.generating) {
       // 上次生成失败暂停着：新段说出口就把整轮合并重试。
       round.blocked = false;
       this.dispatchAttempt(round, round.turnId !== null ? "merge" : "first");
@@ -975,7 +1099,124 @@ class TalkStore {
     if (!attempt || attempt.playbackDone || attempt.failed) {
       this.dispatchAttempt(round, round.turnId !== null ? "merge" : "first");
     }
-    // 响应正在播放或排队播放：这段是积压，播放开始/播完时合并。
+    // 短应答正在播放或排队播放：不打断，这段是积压，播完合并。
+  }
+
+  /**
+   * 用户开口发来新段时打断播放：正在播放或排队的是正式回复
+   * （listening === false）、开场或重播，就取消当前与排队的
+   * 正式气泡、停掉语音。短应答（listening === true）正在播
+   * 放时不打断——那本来就是她在让话轮，新段照旧堆积。
+   *
+   * 打断不等于手动停止：不置 round.stopped、不结束这一轮、
+   * 不清掉未被接住的用户行。正式回复已生成完且没有下一条在
+   * 生成时，直接走 transitionAfterPlayback 的行清理与合并派
+   * 发，累积段落立刻发；下一条响应已在生成时只停当前播放，
+   * 新段堆积，它开始播放时照旧合并（生成串行，不叠派）。被
+   * 打断的这条本身还在生成补条时，后面到的气泡不再呈现，生
+   * 成完再合并派发。开场还在生成时同理，生成完补打断说明。
+   */
+  private interruptPlaybackForSend(round: Round): boolean {
+    const playing = this.playingJob;
+    const playingInterruptible =
+      !!playing && (playing.kind !== "reply" || playing.attempt?.listening === false);
+    if (playing && !playingInterruptible) return false; // 短应答在播，不打断
+    const shouldCancel = (job: PlayJob): boolean => {
+      if (job === playing) return true;
+      if (job.kind !== "reply") return true; // 排队的开场/重播一并让位
+      const attempt = job.attempt;
+      if (!attempt || attempt.listening !== false) return false; // 短应答留着播
+      // 下一条响应已在生成：它的气泡留着开始播放时合并积压；
+      // 正在播的这条本身在生成补条则取消，后到的也不再呈现。
+      return round.generating !== attempt || attempt === playing?.attempt;
+    };
+    const queuedTargets = this.playQueue.filter(shouldCancel);
+    if (!playingInterruptible && !queuedTargets.length) return false;
+    const targets = [...(playingInterruptible && playing ? [playing] : []), ...queuedTargets];
+    const targetSet = new Set(targets);
+    this.playQueue = this.playQueue.filter((job) => !targetSet.has(job));
+    const targetAttempts = new Map<number, Attempt>();
+    let interruptedOpeningId: number | null = null;
+    for (const job of targets) {
+      job.cancelled = true;
+      if (job.attempt) targetAttempts.set(job.attempt.id, job.attempt);
+      if (job.kind === "opening" && job.openingId !== undefined) interruptedOpeningId = job.openingId;
+    }
+    // 语音立刻停：当前句与排队的句子信号全部放行，播放循环
+    // 靠 job.cancelled 退出，不等播完、也不等字幕停留走完。
+    sound.clearVoice();
+    round.holdLinesForDispatch = true;
+    if (interruptedOpeningId !== null) {
+      this.openingPlaybackStopped = true; // 后面到的开场补条也不再呈现
+      if (this.openingGenerating) {
+        this.pendingOpeningInterrupt = {
+          openingId: interruptedOpeningId,
+          presentedText: this.openingPresentedText,
+          round,
+        };
+      } else {
+        this.recordInterruptedNote(round, this.openingPresentedText, this.openingText);
+      }
+    }
+    const attempts = [...targetAttempts.values()].sort((a, b) => a.seqStart - b.seqStart);
+    for (const attempt of attempts) {
+      attempt.interrupted = true;
+      attempt.playbackDone = true;
+      // 已生成完的立刻把没播的尾巴记成打断说明；还在生成补
+      // 条的等生成完（onAttemptGenerationDone）再记，尾巴才全。
+      if (attempt.generationDone) this.finalizeInterruptedAttempt(attempt);
+    }
+    this.set({ listening: false, mood: "waiting", waitingFor: "reply", emotion: "thinking" });
+    this.persistRound();
+    // 最新一条已生成完的正式回复走现有的播完转移：清掉它接住
+    // 的行；没有下一条在生成就立刻合并派发累积段落，有生成
+    // 中的就只清行、新段继续堆积。还在生成补条的这条等生成完
+    // 由 onAttemptGenerationDone 合并派发。
+    const latest = attempts.at(-1);
+    if (latest?.generationDone) this.transitionAfterPlayback(latest);
+    return true;
+  }
+
+  /** 记一条打断说明：实际呈现的部分算说出口，没播的尾巴标明
+   *  他没听见。尾巴为空（说到最后一句才被打断）就不记。 */
+  private recordInterruptedNote(round: Round, spoken: string, fullText: string) {
+    const unheard = fullText.startsWith(spoken) ? fullText.slice(spoken.length) : fullText;
+    if (!unheard.trim()) return;
+    const note = { spoken, unheard };
+    const duplicate = round.pendingInterrupted.some(
+      (n) => n.spoken === note.spoken && n.unheard === note.unheard,
+    );
+    if (!duplicate) round.pendingInterrupted.push(note);
+  }
+
+  /**
+   * 被打断的正式回复收尾：responses 里只留实际呈现的部分，
+   * 没播的尾巴记成打断说明随下一派发带上。生成完时调用（打
+   * 断当下已生成完的立刻调，还在生成补条的等生成完调）。
+   */
+  private finalizeInterruptedAttempt(attempt: Attempt) {
+    if (attempt.interruptedNoteFinalized) return;
+    attempt.interruptedNoteFinalized = true;
+    const round = attempt.round;
+    if (attempt.responseRecorded && attempt.responseIndex !== null) {
+      round.responses[attempt.responseIndex] = attempt.presentedText;
+    } else if (attempt.presentedText) {
+      attempt.responseIndex = round.responses.length;
+      round.responses.push(attempt.presentedText);
+      attempt.responseRecorded = true;
+    }
+    this.recordInterruptedNote(round, attempt.presentedText, attempt.responseText);
+    this.persistRound();
+  }
+
+  /** 开场生成完后补记打断说明：全文到齐，尾巴才算得准。 */
+  private finalizePendingOpeningInterrupt() {
+    const pending = this.pendingOpeningInterrupt;
+    if (!pending) return;
+    this.pendingOpeningInterrupt = null;
+    if (pending.round.stopped || this.round !== pending.round) return;
+    this.recordInterruptedNote(pending.round, pending.presentedText, this.openingText);
+    this.persistRound();
   }
 
   /** 输入框打字状态：短应答播完时若有正在打的字，先不发
@@ -1020,6 +1261,10 @@ class TalkStore {
     if (round.stopped || round.generating || this.openingGenerating || this.round !== round) return;
     const includedCount = kind === "stopped" ? round.dispatchedCount : round.lines.length;
     const attempt = this.newAttempt(round, kind, includedCount, round.nextSeq);
+    // 攒着的打断说明随这次派发带上，标明哪部分他没听见；
+    // 派发失败时 failAttempt 还回来，下一派发再带。
+    attempt.interruptedNotes = round.pendingInterrupted;
+    round.pendingInterrupted = [];
     round.attempt = attempt;
     round.generating = attempt;
     round.dispatchedCount = includedCount;
@@ -1031,16 +1276,20 @@ class TalkStore {
     );
     this.wake();
     this.persistRound();
+    // 刚打断过播放时，她说到一半的气泡留在画面上句末小点，
+    // 不清空成等待小点；其余新一轮照旧清掉上一条。
+    const holdLines = round.holdLinesForDispatch;
+    round.holdLinesForDispatch = false;
     if (!this.playingJob && !this.playQueue.length) {
       // 她没在说话：新一轮先清掉上一条的补播语音、转等待小点；
       // 合并/停下来了时上一条响应留在气泡里、句末小点。
-      if (kind === "first") sound.clearVoice();
+      if (kind === "first" && !holdLines) sound.clearVoice();
       this.set({
         listening: false,
         mood: "waiting",
         waitingFor: "reply",
         emotion: "thinking",
-        lines: kind === "first" ? [] : this.state.lines,
+        lines: kind === "first" && !holdLines ? [] : this.state.lines,
         speakingTurn: null,
         notice: null,
       });
@@ -1059,7 +1308,8 @@ class TalkStore {
         texts,
         turnId: round.turnId ?? undefined,
         dispatchKind: attempt.kind,
-        priorResponses: round.responses,
+        priorResponses: [...round.responses],
+        interrupted: attempt.interruptedNotes,
         seqStart: attempt.seqStart,
         stoppedAgain: attempt.kind === "stopped" && round.stoppedAttempts >= 1,
         ...this.localTime(),
@@ -1111,7 +1361,8 @@ class TalkStore {
       attempt.enqueuedSeqs.add(bubble.seq);
       attempt.jobsTotal += 1;
       added += 1;
-      if (!attempt.playbackStopped && !round.stopped && round.turnId !== null) {
+      // 被打断的正式回复后面到的补条不再呈现，只记全文算尾巴。
+      if (!attempt.playbackStopped && !attempt.interrupted && !round.stopped && round.turnId !== null) {
         this.enqueueJob({
           kind: "reply",
           group: `turn:${round.turnId}`,
@@ -1173,24 +1424,41 @@ class TalkStore {
   }
 
   /** 响应文字全到了：记下她说出口的话；已在播放且有积压就
-   *  合并重发；已经播完（补条超时）就按播完往下走。 */
+   *  合并重发；已经播完（补条超时）就按播完往下走。被打断的
+   *  只记实际呈现的部分，尾巴记成打断说明随合并派发带上。 */
   private onAttemptGenerationDone(attempt: Attempt) {
     if (attempt.generationDone) return;
     attempt.generationDone = true;
     const round = attempt.round;
     if (round.generating === attempt) round.generating = null;
-    if (attempt.responseText && !attempt.responseRecorded) {
+    if (attempt.interrupted) {
+      this.finalizeInterruptedAttempt(attempt);
+    } else if (attempt.responseText && !attempt.responseRecorded) {
+      attempt.responseIndex = round.responses.length;
       round.responses.push(attempt.responseText);
       attempt.responseRecorded = true;
     }
     this.persistRound();
     if (round.stopped || this.round !== round) return;
     if (
-      attempt.playbackStarted &&
+      // 被打断的这条可能还没开始播放就被取消（气泡间隔里），
+      // 生成完同样立刻合并派发积压，不等一个不会来的播放开始。
+      (attempt.playbackStarted || attempt.interrupted) &&
       round.attempt === attempt &&
       round.lines.length > round.dispatchedCount
     ) {
       this.dispatchAttempt(round, "merge");
+      return;
+    }
+    if (
+      attempt.interrupted &&
+      attempt.playbackDone &&
+      round.attempt === attempt &&
+      attempt.listening === false
+    ) {
+      // 被打断且没有积压（积压已被别的派发带走）：按播完转移
+      // 清行结束，打断说明已随那次派发带上或攒在 round 里。
+      this.transitionAfterPlayback(attempt);
       return;
     }
     if (!attempt.playbackDone && attempt.jobsTotal > 0 && attempt.jobsDone >= attempt.jobsTotal) {
@@ -1272,6 +1540,13 @@ class TalkStore {
     const round = attempt.round;
     if (round.generating === attempt) round.generating = null;
     if (round.attempt === attempt) round.attempt = null;
+    // 这次派发没递到她手里：带上的打断说明还回去，下一派发
+    // 再带；这条本身被打断过、尾巴已知的也一并记下。
+    if (attempt.interruptedNotes.length) {
+      round.pendingInterrupted = [...attempt.interruptedNotes, ...round.pendingInterrupted];
+      attempt.interruptedNotes = [];
+    }
+    if (attempt.interrupted) this.finalizeInterruptedAttempt(attempt);
     round.blocked = true;
     round.pendingStopped = false;
     this.setBubbleStatus(
@@ -1389,6 +1664,7 @@ class TalkStore {
     this.round = null;
     this.persistedRound = null;
     this.openingGenerating = false;
+    this.pendingOpeningInterrupt = null;
     this.draftActive = false;
     this.shownTurnId = null;
     try {
@@ -1492,7 +1768,9 @@ class TalkStore {
         const job = this.playQueue.shift();
         if (!job) break;
         this.playingJob = job;
-        if (job.gapBefore && !job.cancelled) await sleep(BUBBLE_GAP);
+        // 气泡间隔的等待也能被打断取消，不拖住下一条。
+        if (job.gapBefore && !job.cancelled)
+          await this.sleepWhileLive(BUBBLE_GAP, () => epoch === this.epoch && !job.cancelled);
         if (epoch !== this.epoch) return;
         if (!job.cancelled) await this.playBubble(job, epoch);
         if (epoch !== this.epoch) return;
@@ -1576,6 +1854,11 @@ class TalkStore {
       if (started) await this.waitVoiceStart(started, live);
       if (!live()) return;
       shown.push(segment.text);
+      // 字幕出现才算呈现过：被打断时只有呈现过的部分算说出
+      // 口，没轮到的句子是他没听见的尾巴。
+      if (job.attempt) job.attempt.presentedText += segment.text;
+      if (job.kind === "opening" && job.openingId === this.openingId)
+        this.openingPresentedText += segment.text;
       const shownAt = Date.now();
       this.shownTurnId = job.turnId;
       this.set({
@@ -1597,8 +1880,21 @@ class TalkStore {
       const waitVoice = voice.done[i];
       if (waitVoice) await waitVoice;
       const remaining = shownAt + readingTime(segment.text) - Date.now();
-      if (remaining > 0) await sleep(remaining);
+      // 字幕最短停留的等待能被打断取消：声音停了，下一条气泡
+      // 不被旧等待拖住。
+      if (remaining > 0) await this.sleepWhileLive(remaining, live);
       if (!live()) return;
+    }
+  }
+
+  /** 睡到时长走完或这条气泡被取消为止：打断/停止后立刻醒，
+   *  不让字幕停留、气泡间隔的旧等待拖住下一条。 */
+  private async sleepWhileLive(ms: number, live: () => boolean) {
+    const deadline = Date.now() + ms;
+    while (live()) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) return;
+      await sleep(Math.min(50, remaining));
     }
   }
 
@@ -1617,7 +1913,7 @@ class TalkStore {
     const deadline = Date.now() + VOICE_START_TIMEOUT;
     while (!settled && live()) {
       if (Date.now() >= deadline && !sound.awaitingUnlock) return;
-      await sleep(150);
+      await sleep(50);
     }
   }
 

@@ -813,15 +813,20 @@ export const Actions = {
   }),
 
   talk: defineAction({
-    description: `保存用户对${character.name}说的话，并请 Muse 的 agent 以${character.name}的身份回复；文字回复通过 saveReply 送回。连续对话：第一段立刻派（dispatchKind 为 first，texts 是这一轮到目前为止的全部段落，text 为第一段）；她响应播放时把原请求与积压合并重发（merge，带 turnId 与她已说出口的 priorResponses，同一轮记录更新、气泡编号从 seqStart 接着排）；短应答播完用户没再输入时发 stopped（用户停下来了）。每次派发提示都带「如果用户的句子不全，可能话还没说完。如果你认为他还没说完想继续听，可以简短应答并带<我在听>标记」，由她自己判断。`,
+    description: `保存用户对${character.name}说的话，并请 Muse 的 agent 以${character.name}的身份回复；文字回复通过 saveReply 送回。连续对话：第一段立刻派（dispatchKind 为 first，texts 是这一轮到目前为止的全部段落，text 为第一段）；她响应播放时把原请求与积压合并重发（merge，带 turnId 与她已说出口的 priorResponses，同一轮记录更新、气泡编号从 seqStart 接着排）；正式回复播放时用户开口打断也立刻合并派发，被打断的回复只有实际呈现的部分进 priorResponses，没播的尾巴走 interrupted 标明他没听见，短应答播放时不打断；短应答播完用户没再输入时发 stopped（用户停下来了）。每次派发提示都带「如果用户的句子不全，可能话还没说完。如果你认为他还没说完想继续听，可以简短应答并带<我在听>标记」，由她自己判断。`,
     request: z.object({
       text: z.string().trim().min(1).max(500),
       texts: z.array(z.string().trim().min(1).max(500)).min(1).max(32).optional(),
       /** 连续对话同一轮的记录 id；合并重发/停下来了时带上，更新同一轮而不是新记一轮。 */
       turnId: z.number().int().optional(),
       dispatchKind: z.enum(["first", "merge", "stopped"]).optional(),
-      /** 她这一轮已经说出口的应答（短应答在内），合并重发时带上，承接不重复。 */
+      /** 她这一轮已经说出口的应答（短应答在内），合并重发时带上，承接不重复。被打断的只含实际呈现的部分。 */
       priorResponses: z.array(z.string().max(2000)).max(16).optional(),
+      /** 被用户开口打断的回复：spoken 是实际呈现过、他听见的部分，unheard 是没播到的尾巴、他没听见，提示里标明边界。 */
+      interrupted: z
+        .array(z.object({ spoken: z.string().max(2000), unheard: z.string().max(2000) }))
+        .max(8)
+        .optional(),
       /** 这次响应气泡的起始编号（一轮里接着之前的应答排）。 */
       seqStart: z.number().int().min(1).max(60).optional(),
       /** 已经发过一次「用户停下来了」她还带标记应答，这次请她正式回复。 */
@@ -891,6 +896,7 @@ export const Actions = {
           priorResponses: args.priorResponses ?? [],
           seqStart: args.seqStart ?? 1,
           stoppedAgain: args.stoppedAgain ?? false,
+          interrupted: args.interrupted ?? [],
         },
         history: [...history].reverse().map((t) => ({ userText: t.userText, segments: parseSegments(t.segments) })),
         memories: memories.map((m) => m.text),
