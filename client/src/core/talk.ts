@@ -101,6 +101,17 @@ function voiceKeyOf(turn: Pick<Turn, "id" | "kind" | "openingId">, seq: number):
     : `turn:${turn.id}:${seq}`;
 }
 
+/**
+ * 清空范围：聊天记录 / 她记住的事 / 共享近况与背景，三项各自
+ * 勾选。欲望账不在其中——结算流水记在每轮上，清聊天记录时
+ * 账随记录回初始，删单轮时重放回退。
+ */
+export type ClearScope = {
+  history: boolean;
+  memories: boolean;
+  shared: boolean;
+};
+
 export type Mood = "idle" | "waiting" | "speaking";
 
 /** 在等什么：角色先开口的开场、角色对一批话的回复，还是历史重播
@@ -735,6 +746,7 @@ class TalkStore {
       // 期间用户说的话先排队，生成完立刻派回复（朗读可重叠）。
       let current = opening;
       const played = new Set<number>();
+      let deleted = false;
       let deadline = Date.now() + REPLY_TIMEOUT;
       while (Date.now() < deadline) {
         const bubbles = bubblesOf(current as Pick<Turn, "bubbles" | "segments">);
@@ -772,11 +784,24 @@ class TalkStore {
         if (epoch !== this.epoch) return;
         const result = await api.getOpening({ openingId: opening.id }).catch(() => null);
         if (epoch !== this.epoch) return;
+        // 开场记录没了是用户在历史里删了这段开场（请求失败时
+        // result 为 null，不算）：立刻停，不等超时。
+        if (result && !result.opening) {
+          deleted = true;
+          break;
+        }
         if (result?.opening) current = result.opening;
       }
       if (epoch !== this.epoch) return;
       this.openingGenerating = false;
-      if (played.size) {
+      if (deleted) {
+        // 被删的开场不兜底、也不另开场，舞台已由 deleteTurn
+        // 清掉；生成期间排队说的话照常派回复。
+        await this.refreshTurns();
+        if (epoch !== this.epoch) return;
+        this.maybeDispatchRound();
+        this.maybeFinish();
+      } else if (played.size) {
         await this.refreshTurns();
         if (epoch !== this.epoch) return;
         // 生成期间被打断的开场：全文到齐了，把没听见的尾巴记
@@ -1653,7 +1678,21 @@ class TalkStore {
     this.set({ characterName: name, greeting });
   }
 
-  async clearHistory() {
+  /**
+   * 按勾选范围清空（设置面板确认后调用）：默认只清聊天记录。
+   * 勾了聊天记录才停播、清舞台并在清完后重新开场；只清她记
+   * 住的事 / 共享近况与背景时舞台原样不动，下一句
+   * 回复自然按清完的状态来。成功返回 true；没清掉返回 false，
+   * 面板留着勾选让用户再试（清聊天记录失败时把服务端还留着
+   * 的记录读回来、舞台回到最后一句，不假装已清）。
+   */
+  async clearHistory(
+    scope: ClearScope = { history: true, memories: false, shared: false },
+  ): Promise<boolean> {
+    if (!scope.history) {
+      const result = await api.clearHistory(scope).catch(() => null);
+      return result?.ok === true;
+    }
     this.epoch += 1;
     for (const job of this.playQueue) job.cancelled = true;
     if (this.playingJob) this.playingJob.cancelled = true;
@@ -1684,18 +1723,29 @@ class TalkStore {
       emotion: "neutral",
       notice: null,
     });
-    await api.clearHistory({});
+    const result = await api.clearHistory(scope).catch(() => null);
+    if (!result?.ok) {
+      await this.refreshTurns();
+      this.restoreLastTurn();
+      return false;
+    }
     this.set({ turns: [] });
     void this.opening();
+    return true;
   }
 
   /**
    * 删掉「聊过的话」里的一轮（确认在面板里做）：服务端删用户
-   * 文字与她的回应，源自这一轮的记忆、引用它的近况与语音
-   * 缓存一并清理。页面这边：记录移除；若正是进行中的这一轮
-   * 或舞台上呈现的那轮，停播、清行、清气泡，不再派发。
+   * 文字与她的回应（开场轮连开场记录一起），源自这一轮的
+   * 记忆、引用它的近况与语音缓存一并清理。页面这边：记录
+   * 移除；若正是进行中的这一轮或舞台上呈现的那轮，停播、
+   * 清行、清气泡，不再派发。删最新开场不触发新开场，舞台
+   * 回到安静状态；删旧开场不动舞台上正在呈现的内容。
    */
   async deleteTurn(turnId: number): Promise<boolean> {
+    const turn = this.state.turns.find((t) => t.id === turnId);
+    const openingId = turn?.kind === "opening" ? turn.openingId : null;
+    const wasLast = this.state.turns.at(-1)?.id === turnId;
     const result = await api.deleteTurn({ turnId }).catch(() => null);
     if (!result?.ok) return false;
     this.set({ turns: this.state.turns.filter((t) => t.id !== turnId) });
@@ -1711,13 +1761,47 @@ class TalkStore {
       this.endRound(round);
       this.set({ mood: "idle", waitingFor: null, speakingTurn: null, listening: false, lines: [] });
       this.shownTurnId = null;
-    } else if (this.shownTurnId === turnId || this.state.speakingTurn === turnId) {
-      for (const job of this.playQueue) if (job.turnId === turnId) job.cancelled = true;
-      this.playQueue = this.playQueue.filter((job) => job.turnId !== turnId);
-      if (this.playingJob?.turnId === turnId) this.playingJob.cancelled = true;
+      return true;
+    }
+    // 开场气泡的播放任务 turnId 为空、靠 openingId 对应（重播
+    // 任务带 turnId），两种都认，删掉的那轮不再出声、不再呈现。
+    const matches = (job: PlayJob) =>
+      job.turnId === turnId || (openingId !== null && job.openingId === openingId);
+    const playingMatches = this.playingJob ? matches(this.playingJob) : false;
+    const queuedMatches = this.playQueue.some(matches);
+    for (const job of this.playQueue) if (matches(job)) job.cancelled = true;
+    this.playQueue = this.playQueue.filter((job) => !matches(job));
+    if (playingMatches && this.playingJob) this.playingJob.cancelled = true;
+    // 这次进入的开场被删：后面的补条不再呈现，被打断时记下的
+    // 呈现文字也不再带进回复提示，免得删掉的话又被引用回来。
+    const currentOpening = openingId !== null && this.openingId === openingId;
+    if (openingId !== null && this.pendingOpeningInterrupt?.openingId === openingId)
+      this.pendingOpeningInterrupt = null;
+    if (currentOpening) {
+      this.openingPlaybackStopped = true;
+      this.openingText = "";
+      this.openingPresentedText = "";
+      this.openingId = null;
+    }
+    // 舞台上呈现的正是被删的这轮才清气泡：重进时全文呈现的
+    // 开场（shownTurnId）、重播中（speakingTurn）、刚开场正在
+    // 播或播完停留在舞台上的最新开场。删旧开场时舞台原样。
+    const stageShowsDeleted =
+      this.shownTurnId === turnId ||
+      this.state.speakingTurn === turnId ||
+      playingMatches ||
+      queuedMatches ||
+      (currentOpening && wasLast);
+    if (stageShowsDeleted) {
       sound.clearVoice();
       this.shownTurnId = null;
-      this.set({ mood: "idle", waitingFor: null, speakingTurn: null, lines: [] });
+      if (this.round) {
+        // 用户已经开口、这一轮在走：只清掉被删的气泡，等待态
+        // 按进行中的对话算，不把舞台打回安静。
+        this.set({ lines: [], speakingTurn: null, waitingFor: this.nextWaitingFor() });
+      } else {
+        this.set({ mood: "idle", waitingFor: null, speakingTurn: null, lines: [] });
+      }
     }
     return true;
   }

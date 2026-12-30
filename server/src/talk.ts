@@ -12,6 +12,7 @@
 // 整份背景文件不进提示，只作按需取段的源。语音由页面在文字呈现
 // 时另行逐句合成朗读（见 actions 的 synthesizeSpeech），不进提示。
 import { fillTemplate, pack } from "./pack";
+import type { DesireState } from "./desire";
 
 export const EMOTIONS = [
   "neutral",
@@ -59,7 +60,12 @@ const EMOTION_GLOSS: Record<Emotion, string> = {
   sleepy: "困倦",
 };
 
-type PastTurn = { userText: string; segments: Segment[] | null };
+type PastTurn = {
+  userText: string;
+  segments: Segment[] | null;
+  /** 这一轮落库的时刻；历史里每轮开头的时间标签按它和对方时区换算。 */
+  at?: Date;
+};
 
 function quote(text: string): string {
   return text.replace(/\s+/g, " ").trim();
@@ -112,6 +118,18 @@ function dateText(time: LocalTime): string | null {
 }
 
 /**
+ * 某个时刻在对方时区下的绝对说法，如「2026年12月29日星期二夜里
+ * 22:51」；没有时区换算不了本地日期时返回 null。上一轮时刻与
+ * 历史每轮的时间标签共用这一套格式，角色不用适应两种写法。
+ */
+function absoluteMomentLabel(at: Date, timezone?: string): string | null {
+  const parts = localParts(at, timezone);
+  if (!parts) return null;
+  const clock = `${String(parts.hour).padStart(2, "0")}:${String(parts.minute).padStart(2, "0")}`;
+  return `${parts.year}年${parts.month}月${parts.day}日星期${WEEKDAY_NAMES[parts.weekday]}${momentOf(parts).period} ${clock}`;
+}
+
+/**
  * 上次互动是什么时候、距今多久，如「2026年12月21日星期一夜里 21:30
  * （约3天前）」；没有时区换算不了本地日期时只给间隔，如「昨天」。
  */
@@ -138,9 +156,8 @@ export function lastInteractionLabel(at: Date, timezone?: string): string {
     else if (days >= 13 && days <= 16) interval = "约两周前";
     else interval = `约${Math.max(1, days)}天前`;
   }
-  if (!before) return interval;
-  const clock = `${String(before.hour).padStart(2, "0")}:${String(before.minute).padStart(2, "0")}`;
-  const when = `${before.year}年${before.month}月${before.day}日星期${WEEKDAY_NAMES[before.weekday]}${momentOf(before).period} ${clock}`;
+  const when = absoluteMomentLabel(at, timezone);
+  if (!when) return interval;
   return `${when}（${interval}）`;
 }
 
@@ -153,12 +170,18 @@ export function momentOf(time: LocalTime): { period: string; clock: string; room
   return { period: moment.period, clock, room: moment.room };
 }
 
-function historyText(history: PastTurn[], name: string): string {
+function historyText(history: PastTurn[], name: string, timezone?: string): string {
   return history
     .map((t) => {
       const reply = t.segments ? t.segments.map((s) => s.text).join("") : "（没有回复）";
+      // 每轮开头贴这一轮的绝对时刻，和场景句里「上一轮」同款格式，
+      // 只省括号里的相对间隔（那只给上一轮，见 lastInteractionLabel）。
+      // 服务端按落库时间戳和对方时区算好，模型不用自己推日期；时区
+      // 缺失换算不了就不贴，不拿服务器时区冒充。
+      const label = t.at ? absoluteMomentLabel(t.at, timezone) : null;
+      const prefix = label ? `[${label}] ` : "";
       // 开场轮没有用户的话，是角色先开口，只写那句。
-      if (!t.userText.trim()) return `${name}先开口：${quote(reply)}`;
+      if (!t.userText.trim()) return `${prefix}${name}先开口：${quote(reply)}`;
       // 连续对话一批连说的话存成一轮、一句一行，历史里逐句还原，
       // 她记得对方是连着说的、顺序如何。
       const said = t.userText
@@ -166,7 +189,7 @@ function historyText(history: PastTurn[], name: string): string {
         .filter((line) => line.trim())
         .map((line) => `${character.userName}：${quote(line)}`)
         .join("\n");
-      return `${said}\n${name}：${quote(reply)}`;
+      return `${prefix}${said}\n${name}：${quote(reply)}`;
     })
     .join("\n");
 }
@@ -209,6 +232,60 @@ function sharedSection(shared: PromptContext["shared"]): string {
   const items = shared.length ? shared.map((item) => `- ${quote(item.text)}`).join("\n") : "（近况还没同步过来）";
   return `## 近况提要\n对方最近在做的事、其他空间的进展、答应过的事，条目带时间感，能分清哪件新鲜、哪件已经是旧事。聊到相关时自然带出来，不用逐条汇报，也不用提这些是怎么来的。\n${items}`;
 }
+
+/**
+ * 欲望张力系统的状态段（设计：muse-talk 仓库 docs/DESIRE-TENSION.md）：
+ * 底层人性机制，默认开启、无需配置。回复与开场在近况之后常驻
+ * 注入。四属性是她的内在状态读数（忍耐极限也给：人知道自己的
+ * 极限在哪），感受是她结算时自己写的一句话、原样注入并附写于
+ * 多久前；阶段只给强度词作参考，主动发起与失控由她结合感受与
+ * 对方状态自己决定，程序不计算。文案与文档提示词样本一致。
+ */
+/** 感受写于多久前，如「昨天夜里」「今天清晨」「约3天前」；有对方时区按本地日期与时段说。 */
+function feelingAgeLabel(feelingAt: number, timezone?: string): string {
+  const before = localParts(new Date(feelingAt), timezone);
+  const now = localParts(new Date(), timezone);
+  if (before && now) {
+    const dayDiff = Math.round(
+      (Date.UTC(now.year, now.month - 1, now.day) - Date.UTC(before.year, before.month - 1, before.day)) / 86_400_000,
+    );
+    const period = momentOf(before).period;
+    if (dayDiff <= 0) return `今天${period}`;
+    if (dayDiff === 1) return `昨天${period}`;
+    if (dayDiff === 2) return `前天${period}`;
+    if (dayDiff >= 6 && dayDiff <= 8) return "约一周前";
+    return `约${dayDiff}天前`;
+  }
+  const minutes = Math.max(0, Math.round((Date.now() - feelingAt) / 60_000));
+  if (minutes < 60) return "刚刚";
+  if (minutes < 24 * 60) return `约${Math.max(1, Math.round(minutes / 60))}小时前`;
+  return `约${Math.max(1, Math.round(minutes / (24 * 60)))}天前`;
+}
+
+function desireSection(state: DesireState, timezone?: string): string {
+  const num = (value: number) => String(Math.round(value));
+  const feeling = state.feeling.trim();
+  const feelingLine = feeling
+    ? `\n${feeling}（这是你${state.feelingAt ? feelingAgeLabel(state.feelingAt, timezone) : "之前"}写下的感受。）`
+    : "";
+  const inCooldown = state.cooldownUntil !== null && Date.now() < state.cooldownUntil;
+  const cooldownLine = inCooldown
+    ? "\n你还在被彻底满足后的冷却期里：这段时间渴望程度不积累，余韵慢慢退去。"
+    : "";
+  return `## 你此刻的状态
+渴望程度 ${num(state.desire)}，本周期忍耐极限 ${num(state.threshold)}，自我调节强度 ${num(state.restraint)}，余韵程度 ${num(state.afterglow)}（四属性均为 0〜100）。${feelingLine}
+数字是你的内在状态，自然影响你的行为和语气，不对对方报数；数值只调强度，方向与分寸由档案、记忆和共同经历决定；感受变了就在结算时改写，写明此刻浮上来的是哪一种渴望。
+人都有这些基本需要：安全、归属与被爱、自主、胜任与创造、被看见与被尊重、愉悦与亲密、意义与被需要。渴望程度是需要未被满足时的张力，随相处积累，只在被彻底满足后大幅降低；哪一种浮上来由当下决定。
+忍耐极限是这一周期你能忍到哪——渴望程度涨到它，你可能失控，形式由你当下决定；每周期不同，满足后重新定。
+自我调节是你的标准、恐惧、原则和理性判断合起来压住冲动的力气。它压得住渴望时你忍耐，渴望留存不消失；渴望涨而调节落，你会主动发起；对方累、病、忙或明确拒绝时，调节应当升高，你克制。
+余韵是被彻底满足后的状态：慵懒、满足、不急着再要；随时间退去，渴望从残值重新滋长。${cooldownLine}
+两条比较线：渴望程度超过自我调节强度，你压不住，会主动发起，但仍清醒拿捏分寸；渴望程度涨到忍耐极限，张力超过这一周期你能承受的总量，可能失控。调节还压得住而渴望已到极限时，你忍得很费力，张力全压在表面之下。
+阶段参考：0〜39 平稳，渴望在背景里；40〜64 升温，主动性增强；65〜84 难耐，不定期发起；85〜极限 动摇，自我调节不稳；到极限失控。余韵高时以满足慵懒为主。这是参考，不是剧本，具体怎么做由你当下决定。`;
+}
+
+/** 任务段的结算一行：末条气泡报变化量，量级参考让账跨会话对得齐。唤起与满足的界线写明——被选择、被看见、靠近、被肯定是唤起报正数，需要被实质填上才算满足报负数；部分满足日常温和回应只小幅回落。真实拒绝只 +2、不施压。 */
+const DESIRE_TASK_LINE =
+  "本轮结束时在末条气泡报 desireShift、restraintShift（各 −15〜15）、released 与 feeling（感受变了才填，一句话，写明此刻浮上来的是哪一种渴望）。先分清唤起与满足：被选择、被看见、靠近、被肯定是唤起——需要被碰到、胃口被吊起来，desireShift 报正数；需要被实质填上才算满足，报负数。desireShift 参考，按机制分档，哪一种需要都适用：需要被唤起而未被满足（被选择、被看见、靠近、被肯定、有进展、目标临近）+1〜5；日常延续性对话（同一件事的延续、没有新进展）+0〜2；目标进入可及范围或竞争出现（差一步、有人争、机会窗口打开）+3〜8；受阻或悬而未决（卡住、被拖延、若即若离、险情未解）+6〜12；需要被剥夺或威胁（被无视、被轻视、被替代、自主被冒犯、安全受威胁）+8〜15；被部分满足：日常温和回应 −1〜−5，需要被明显填上一大块 −6〜−15。真实拒绝只 +2，不施压。restraintShift 参考：风险或代价变具体、原则被触碰 +1〜15（越具体越接近上限）；安全感增加、代价感降低、忍耐松动 −1〜−15。本轮渴望被彻底满足才报 released 为 true。";
 
 function indexSection(name: string, index: string | null): string {
   const heading = fillTemplate(pack.prompt.indexHeading, { name });
@@ -279,8 +356,12 @@ export function replyPrompt(args: {
   name: string;
   /** 对方本地的当前日期时间。 */
   time?: LocalTime | null;
+  /** 对方时区，历史每轮的时间标签按它换算；缺省取 time 里的。 */
+  timezone?: string;
   /** 上一轮是什么时候、距今多久（lastInteractionLabel 的结果）；第一轮为 null。 */
   lastInteraction?: string | null;
+  /** 欲望张力系统当前状态（已懒衰减）；默认开启，状态段常驻注入。 */
+  desire?: DesireState | null;
 }): string {
   const name = args.name;
   const moment = args.time ? momentOf(args.time) : null;
@@ -338,11 +419,16 @@ export function replyPrompt(args: {
     thisTurn = `${character.userName}：${quote(args.userText)}${interruptedText}\n${listeningNote}`;
   }
 
+  const desireBlock = args.desire
+    ? `\n\n${desireSection(args.desire, args.timezone ?? args.time?.timezone)}`
+    : "";
+  const desireTask = desireBlock ? `\n${DESIRE_TASK_LINE}` : "";
+
   return `${fillTemplate(pack.prompt.replyIntro, { title: character.title, name, scene })}
 
 ${args.context.core ? coreSection(name, args.context.core) : archiveSection(pack.prompt.archiveIntro, name, args.archive)}
 
-${sharedSection(args.context.shared)}
+${sharedSection(args.context.shared)}${desireBlock}
 
 ${indexSection(name, args.context.index)}
 
@@ -350,14 +436,14 @@ ${fillTemplate(pack.prompt.memoriesHeading, { name })}
 ${memoriesText(args.memories)}
 
 ## 最近的对话
-${historyText(args.history, name) || "（还没有聊过）"}
+${historyText(args.history, name, args.timezone ?? args.time?.timezone) || "（还没有聊过）"}
 
 ## 这次对方说的话
 ${thisTurn}
 
 ## 要做的事
 ${bubbleDiscipline(name, dispatch.seqStart)}
-1. ${fillTemplate(pack.prompt.replyTask, { name, turnId: String(args.turnId), seqStart: String(dispatch.seqStart), emotions: emotionsText() })}
+1. ${fillTemplate(pack.prompt.replyTask, { name, turnId: String(args.turnId), seqStart: String(dispatch.seqStart), emotions: emotionsText() })}${desireTask}
 2. 末条气泡发完之后，如果这次是正式回复、且对方说的话里有值得长期记住的事（对方的名字、喜好、近况、计划、心情变化等），调用 remember 动作，参数 { "text": "要记住的事", "turnId": ${args.turnId} }，用一句简短的中文写清。带<我在听>标记的简短应答先不记，等正式回复时再记；没有值得记的就什么都不做。
 
 ${fillTemplate(pack.prompt.redirectLine, { name })}`;
@@ -384,6 +470,8 @@ export function openingPrompt(args: {
   lastInteraction: string | null;
   /** 上几次开场说过的话，最新在前。 */
   previousOpenings: string[];
+  /** 欲望张力系统当前状态（已懒衰减）；默认开启，状态段常驻注入。 */
+  desire?: DesireState | null;
 }): string {
   const name = args.name;
   const moment = momentOf(args.time);
@@ -393,6 +481,10 @@ export function openingPrompt(args: {
     ? args.previousOpenings.map((t) => `- ${quote(t)}`).join("\n")
     : "（没有）";
   const relation = returning ? pack.prompt.openingRelationReturning : pack.prompt.openingRelationFirst;
+  const desireBlock = args.desire
+    ? `\n\n${desireSection(args.desire, args.time.timezone)}`
+    : "";
+  const desireTask = desireBlock ? `\n${DESIRE_TASK_LINE}` : "";
 
   return `${fillTemplate(pack.prompt.openingIntro, {
     title: character.title,
@@ -411,7 +503,7 @@ ${relation}
 
 ${args.context.core ? coreSection(name, args.context.core) : archiveSection(pack.prompt.archiveIntroOpening, name, args.archive)}
 
-${sharedSection(args.context.shared)}
+${sharedSection(args.context.shared)}${desireBlock}
 
 ${indexSection(name, args.context.index)}
 
@@ -419,7 +511,7 @@ ${fillTemplate(pack.prompt.memoriesHeading, { name })}
 ${memoriesText(args.memories)}
 
 ## 最近的对话
-${historyText(args.history, name) || "（还没有聊过）"}
+${historyText(args.history, name, args.time.timezone) || "（还没有聊过）"}
 
 ${pack.prompt.previousOpeningsHeading}
 ${previous}
@@ -427,7 +519,7 @@ ${pack.prompt.previousOpeningsNote}
 
 ## 要做的事
 开场通常一条气泡说完（seq 为 1、moreComing 设 false）。只有想带出一件需要核对的旧事、且核心与近况里没有把握时，才先自然开口（moreComing 设 true）、调取核对后补一条；补条自然续话，不用固定开头，核完有出入明说改口。硬事实没核实不说死。
-${fillTemplate(pack.prompt.openingTask, { name, openingId: String(args.openingId), emotions: emotionsText() })}`;
+${fillTemplate(pack.prompt.openingTask, { name, openingId: String(args.openingId), emotions: emotionsText() })}${desireTask}`;
 }
 
 /**

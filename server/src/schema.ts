@@ -23,6 +23,11 @@ export const turns = sqliteTable("turns", {
   moreComing: integer("more_coming").notNull().default(0),
   repliedAt: integer("replied_at", { mode: "timestamp_ms" }),
   error: text("error"),
+  // 欲望张力结算事件（JSON，见 desire.ts DesireEvent）：正式回复
+  // 末条气泡结算时落在本轮上；开场轮镜像 openings 里同一笔
+  // （key 同为 opening:<id>，重放按 key 去重）。删轮删事件并
+  // 重放剩余流水回退账目与感受。短应答不结算、为 null。
+  desireEvent: text("desire_event"),
 });
 
 /** 一次进入空间时角色先开口的开场：按进入时的本地时间现生成。 */
@@ -39,6 +44,9 @@ export const openings = sqliteTable("openings", {
   moreComing: integer("more_coming").notNull().default(0),
   repliedAt: integer("replied_at", { mode: "timestamp_ms" }),
   error: text("error"),
+  // 欲望张力结算事件（JSON，见 desire.ts DesireEvent）：开场
+  // 末条气泡结算时落在这里，并镜像到 turns 里的开场轮。
+  desireEvent: text("desire_event"),
 });
 
 /**
@@ -78,7 +86,13 @@ export const sharedMemories = sqliteTable("shared_memories", {
  * background_file_hash 是全文 SHA-256，相同内容送进来直接短路；
  * 空间只存这一份，不认识里面有哪些节，加材料改同步即可）。
  * 旧键 sync_bundle / memory_file 只在还没有 background_file 时被
- * 读出来拼成一份用，下一次同步落存时清掉。双系统聊天：整份背景
+ * 读出来拼成一份用，下一次同步落存时清掉。欲望张力系统状态也在
+ * 这里（desire_state 一份 JSON，见 server/src/desire.ts）：它
+ * 只是事件账最后一笔快照的缓存，流水本体记在每轮/开场记录的
+ * desire_event 上；desire_opening_balance 是事件账的期初快照
+ * （存量状态迁移时落下，删存量轮次不影响它，清空聊天记录时
+ * 与缓存一并重置为初始账）。只存空间数据库，不进背景同步、
+ * 共享记忆，界面不显示。双系统聊天：整份背景
  * 只作按需取段的源（fetchBackground），开场和聊天提示常驻的是
  * 同步时预生成的精简核心（background_core：身份语气/档案要点与
  * 共识要点，background_core_archive_hash 记生成时的档案指纹，

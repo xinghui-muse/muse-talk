@@ -17,6 +17,21 @@ import { privileged } from "@space/privileged";
 import { asc, desc, eq, inArray, isNotNull, ne } from "drizzle-orm";
 import type { BatchItem } from "drizzle-orm/batch";
 import { fillTemplate, pack } from "./pack";
+import {
+  decayedDesireState,
+  initialDesireState,
+  openingBalanceOf,
+  parseDesireEvent,
+  parseDesireState,
+  parseOpeningBalance,
+  replayDesire,
+  settleDesire,
+  snapshotOf,
+  type DesireEvent,
+  type DesireOpeningBalance,
+  type DesireSettlement,
+  type DesireState,
+} from "./desire";
 import * as schema from "./schema";
 import {
   archiveGreeting,
@@ -45,6 +60,16 @@ const HISTORY_TURNS = 10;
 const MEMORY_LIMIT = 40;
 
 const segmentSchema = z.object({ emotion: z.string(), text: z.string() });
+/**
+ * 欲望张力系统结算字段（可选，搭正式回复/开场的末条气泡，一轮一次）：
+ * 变化量服务端钳制 ±15，这里只挡离谱值。
+ */
+const desireSettlementFields = {
+  desireShift: z.number().min(-100).max(100).optional(),
+  restraintShift: z.number().min(-100).max(100).optional(),
+  released: z.boolean().optional(),
+  feeling: z.string().trim().max(200).optional(),
+};
 const bubbleSchema = z.object({
   seq: z.number(),
   moreComing: z.boolean(),
@@ -346,6 +371,210 @@ async function saveSetting(ctx: Ctx, key: string, value: string) {
     .insert(schema.settings)
     .values({ key, value })
     .onConflictDoUpdate({ target: schema.settings.key, set: { value } });
+}
+
+/**
+ * 欲望张力事件账（机制见 desire.ts）：每轮正式回复/开场结算
+ * 落一笔流水在该轮记录的 desire_event 上（开场在 openings 与
+ * turns 开场轮各一份镜像，key 同为 opening:<id>），settings
+ * 键 desire_state 是最后一笔快照的缓存、提示词读缓存，键
+ * desire_opening_balance 是期初快照。只在空间数据库里，不进
+ * 背景同步、共享记忆，界面不显示。默认开启、无需配置。
+ */
+type DesireLedgerEntry = {
+  event: DesireEvent;
+  /** 这笔流水存着的记录位置（开场两处镜像）。 */
+  turnIds: number[];
+  openingIds: number[];
+};
+
+type DesireLedger = {
+  opening: DesireOpeningBalance;
+  entries: DesireLedgerEntry[];
+  /** 当前缓存状态（最后一笔快照派生）。 */
+  state: DesireState;
+};
+
+/** 收集全部流水：turns 与 openings 两处按 key 去重，位置都记下。 */
+async function loadDesireEntries(ctx: Ctx): Promise<DesireLedgerEntry[]> {
+  const db = ctx.db<typeof schema>();
+  const [turnRows, openingRows] = await Promise.all([
+    db
+      .select({ id: schema.turns.id, desireEvent: schema.turns.desireEvent })
+      .from(schema.turns)
+      .where(isNotNull(schema.turns.desireEvent)),
+    db
+      .select({ id: schema.openings.id, desireEvent: schema.openings.desireEvent })
+      .from(schema.openings)
+      .where(isNotNull(schema.openings.desireEvent)),
+  ]);
+  const byKey = new Map<string, DesireLedgerEntry>();
+  const add = (json: string | null, turnId: number | null, openingId: number | null) => {
+    const event = parseDesireEvent(json);
+    if (!event) return;
+    const entry = byKey.get(event.key) ?? { event, turnIds: [], openingIds: [] };
+    if (turnId !== null) entry.turnIds.push(turnId);
+    if (openingId !== null) entry.openingIds.push(openingId);
+    byKey.set(event.key, entry);
+  };
+  for (const row of turnRows) add(row.desireEvent, row.id, null);
+  for (const row of openingRows) add(row.desireEvent, null, row.id);
+  return [...byKey.values()];
+}
+
+async function loadDesireState(ctx: Ctx): Promise<DesireState | null> {
+  return parseDesireState(await loadSetting(ctx, "desire_state"));
+}
+
+async function saveDesireState(ctx: Ctx, state: DesireState) {
+  await saveSetting(ctx, "desire_state", JSON.stringify(state));
+}
+
+async function saveOpeningBalance(ctx: Ctx, opening: DesireOpeningBalance) {
+  await saveSetting(ctx, "desire_opening_balance", JSON.stringify(opening));
+}
+
+/**
+ * 装载事件账，缺哪块补哪块：
+ * - 期初还没落、也没有流水：存量状态整份作期初（四属性、
+ *   感受、簿记不丢，删存量轮次不影响它）；连存量状态都没有
+ *   就建初始账，期初即初始值。
+ * - 期初还没落、却已有流水（不该发生，结算前必先落期初）：
+ *   以初始值加首笔快照的忍耐极限兜底，不把当前缓存误作期初
+ *   重复计账。
+ * - 缓存丢了：从期初重放流水重建。
+ */
+async function loadDesireLedger(ctx: Ctx, timezone?: string): Promise<DesireLedger> {
+  const [openingRaw, cached, entries] = await Promise.all([
+    loadSetting(ctx, "desire_opening_balance"),
+    loadDesireState(ctx),
+    loadDesireEntries(ctx),
+  ]);
+  let opening = parseOpeningBalance(openingRaw);
+  if (!opening) {
+    if (!entries.length) {
+      opening = openingBalanceOf(cached ?? initialDesireState(Date.now(), timezone));
+    } else {
+      const first = [...entries].sort((a, b) => a.event.settledAt - b.event.settledAt)[0];
+      const base = initialDesireState(first?.event.settledAt ?? Date.now(), timezone);
+      if (first) base.threshold = first.event.snapshot.threshold;
+      opening = openingBalanceOf(base);
+    }
+    await saveOpeningBalance(ctx, opening);
+  }
+  let state = cached;
+  if (!state) {
+    state = replayDesire(opening, entries.map((entry) => entry.event)).state;
+    await saveDesireState(ctx, state);
+  }
+  return { opening, entries, state };
+}
+
+/**
+ * 拼提示词前读状态：装载事件账（存量迁移在此落期初），对方
+ * 时区记进缓存（每日上限按它的日期切分；时区是环境不是账，
+ * 不进流水，重放后下次拼提示会再记）。返回懒衰减后的视图
+ * （衰减锚点不动，重复拼提示不重复衰减）。
+ */
+async function desireForPrompt(ctx: Ctx, timezone?: string): Promise<DesireState> {
+  const now = Date.now();
+  const ledger = await loadDesireLedger(ctx, timezone);
+  let state = ledger.state;
+  if (timezone && state.timezone !== timezone) {
+    state = { ...state, timezone };
+    await saveDesireState(ctx, state);
+  }
+  return decayedDesireState(state, now);
+}
+
+/**
+ * 正式回复/开场的末条气泡结算一轮：流水落在本轮记录上
+ * （开场两处镜像），缓存随之更新。一轮一笔——这轮已有流水
+ * 就不再记，重复 saveReply / saveOpening 不重复入账。她没报
+ * 任何结算字段也落一笔零变化流水：这轮结算过、没变化，账
+ * 上看得见，删轮重放结果不变。短应答不进这里（调用方拦）。
+ */
+async function settleDesireFromBubble(
+  ctx: Ctx,
+  settlement: DesireSettlement,
+  target: { kind: "turn"; turnId: number } | { kind: "opening"; openingId: number },
+): Promise<void> {
+  const key = target.kind === "turn" ? `turn:${target.turnId}` : `opening:${target.openingId}`;
+  const ledger = await loadDesireLedger(ctx);
+  if (ledger.entries.some((entry) => entry.event.key === key)) return;
+  const now = Date.now();
+  const result = settleDesire(ledger.state, settlement, key, now);
+  if (!result.settled) return;
+  const feeling = settlement.feeling?.trim();
+  const event: DesireEvent = {
+    key,
+    kind: target.kind,
+    desireShift: settlement.desireShift ?? 0,
+    restraintShift: settlement.restraintShift ?? 0,
+    appliedDesireShift: result.appliedDesireShift,
+    appliedRestraintShift: result.appliedRestraintShift,
+    released: settlement.released === true,
+    feeling: feeling ? feeling : null,
+    settledAt: now,
+    timezone: result.state.timezone,
+    snapshot: snapshotOf(result.state),
+  };
+  const json = JSON.stringify(event);
+  const db = ctx.db<typeof schema>();
+  const statements: BatchItem<"sqlite">[] = [
+    db
+      .insert(schema.settings)
+      .values({ key: "desire_state", value: JSON.stringify(result.state) })
+      .onConflictDoUpdate({ target: schema.settings.key, set: { value: JSON.stringify(result.state) } }),
+  ];
+  if (target.kind === "turn") {
+    statements.push(
+      db.update(schema.turns).set({ desireEvent: json }).where(eq(schema.turns.id, target.turnId)),
+    );
+  } else {
+    statements.push(
+      db.update(schema.openings).set({ desireEvent: json }).where(eq(schema.openings.id, target.openingId)),
+      db
+        .update(schema.turns)
+        .set({ desireEvent: json })
+        .where(eq(schema.turns.openingId, target.openingId)),
+    );
+  }
+  const [first, ...rest] = statements;
+  if (first) await db.batch([first, ...rest]);
+}
+
+/**
+ * 删轮之后重放事件账：被删那笔已随记录消失，从期初起按剩余
+ * 流水原始时刻重算，改写其后各笔的快照与实际入账量，感受
+ * 回退到剩余流水最后一次新写的（没有则期初的），结果写回
+ * 缓存。调用前先 loadDesireLedger 落好期初（存量轮次删除时
+ * 期初保留、账不变）。
+ */
+async function replayDesireLedger(ctx: Ctx, opening: DesireOpeningBalance): Promise<void> {
+  const entries = await loadDesireEntries(ctx);
+  const { state, events } = replayDesire(opening, entries.map((entry) => entry.event));
+  const byKey = new Map(entries.map((entry) => [entry.event.key, entry]));
+  const db = ctx.db<typeof schema>();
+  const statements: BatchItem<"sqlite">[] = [
+    db
+      .insert(schema.settings)
+      .values({ key: "desire_state", value: JSON.stringify(state) })
+      .onConflictDoUpdate({ target: schema.settings.key, set: { value: JSON.stringify(state) } }),
+  ];
+  for (const event of events) {
+    const entry = byKey.get(event.key);
+    if (!entry) continue;
+    const json = JSON.stringify(event);
+    for (const turnId of entry.turnIds)
+      statements.push(db.update(schema.turns).set({ desireEvent: json }).where(eq(schema.turns.id, turnId)));
+    for (const openingId of entry.openingIds)
+      statements.push(
+        db.update(schema.openings).set({ desireEvent: json }).where(eq(schema.openings.id, openingId)),
+      );
+  }
+  const [first, ...rest] = statements;
+  if (first) await db.batch([first, ...rest]);
 }
 
 /**
@@ -898,13 +1127,17 @@ export const Actions = {
           stoppedAgain: args.stoppedAgain ?? false,
           interrupted: args.interrupted ?? [],
         },
-        history: [...history].reverse().map((t) => ({ userText: t.userText, segments: parseSegments(t.segments) })),
+        history: [...history]
+          .reverse()
+          .map((t) => ({ userText: t.userText, segments: parseSegments(t.segments), at: t.createdAt })),
         memories: memories.map((m) => m.text),
         context: await loadPromptContext(ctx, sections),
         archive: renderArchive(sections),
         name: archiveName(sections),
         time,
+        timezone: args.timezone,
         lastInteraction: previousAt ? lastInteractionLabel(previousAt, args.timezone) : null,
+        desire: await desireForPrompt(ctx, args.timezone),
       });
       let dispatched = false;
       let error: string | null = null;
@@ -931,6 +1164,7 @@ export const Actions = {
       seq: z.number().int().min(1).max(60).default(1),
       moreComing: z.boolean().default(false),
       segments: z.array(segmentSchema).min(1).max(8),
+      ...desireSettlementFields,
     }),
     response: z.object({ ok: z.boolean(), seq: z.number(), moreComing: z.boolean(), bubbles: z.number() }),
     async handler(ctx, args) {
@@ -956,6 +1190,11 @@ export const Actions = {
           error: null,
         })
         .where(eq(schema.turns.id, args.turnId));
+      // 欲望张力结算只认正式回复的末条气泡：短应答（在听标记）和
+      // 后面还有补条的气泡不记账，一轮一次、重试幂等。
+      if (!args.moreComing && !listening) {
+        await settleDesireFromBubble(ctx, args, { kind: "turn", turnId: args.turnId });
+      }
       return { ok: true, seq: args.seq, moreComing, bubbles: bubbles.length };
     },
   }),
@@ -1041,7 +1280,9 @@ export const Actions = {
       const { sections } = await loadArchive(ctx);
       const prompt = openingPrompt({
         openingId: row.id,
-        history: [...history].reverse().map((t) => ({ userText: t.userText, segments: parseSegments(t.segments) })),
+        history: [...history]
+          .reverse()
+          .map((t) => ({ userText: t.userText, segments: parseSegments(t.segments), at: t.createdAt })),
         memories: memories.map((m) => m.text),
         context: await loadPromptContext(ctx, sections),
         archive: renderArchive(sections),
@@ -1060,6 +1301,7 @@ export const Actions = {
             ? lastInteractionLabel(lastActivity, args.timezone)
             : null,
         previousOpenings,
+        desire: await desireForPrompt(ctx, args.timezone),
       });
       let dispatched = false;
       let error: string | null = null;
@@ -1086,6 +1328,7 @@ export const Actions = {
       seq: z.number().int().min(1).max(6).default(1),
       moreComing: z.boolean().default(false),
       segments: z.array(segmentSchema).min(1).max(8),
+      ...desireSettlementFields,
     }),
     response: z.object({ ok: z.boolean(), seq: z.number(), moreComing: z.boolean(), bubbles: z.number() }),
     async handler(ctx, args) {
@@ -1144,6 +1387,10 @@ export const Actions = {
             error: null,
           },
         });
+      // 欲望张力结算只认开场的末条气泡，一次开场一次、重试幂等。
+      if (!args.moreComing) {
+        await settleDesireFromBubble(ctx, args, { kind: "opening", openingId: args.openingId });
+      }
       return { ok: true, seq: args.seq, moreComing, bubbles: bubbles.length };
     },
   }),
@@ -1695,7 +1942,7 @@ export const Actions = {
   }),
 
   deleteTurn: defineAction({
-    description: `删掉「聊过的话」里的一轮：用户那条文字和${character.name}对应的回应一起删，源自这一轮记住的事、逐字引用它的近况、她的语音缓存一并清理，之后提示历史和聊天搜索都不会再带出它。`,
+    description: `删掉「聊过的话」里的一轮：普通轮次删用户那条文字和${character.name}对应的回应，开场轮删她的开场白连同开场记录；源自这一轮记住的事、逐字引用它的近况、她独有的语音缓存一并清理，之后提示历史和聊天搜索都不会再带出它。这一轮的欲望张力结算流水随之删除、剩余流水重放，账目与她写下的感受一并回退。`,
     request: z.object({ turnId: z.number().int() }),
     response: z.object({
       ok: z.boolean(),
@@ -1707,6 +1954,9 @@ export const Actions = {
       const db = ctx.db<typeof schema>();
       const [turn] = await db.select().from(schema.turns).where(eq(schema.turns.id, args.turnId)).limit(1);
       if (!turn) return { ok: false, deletedMemories: 0, deletedShared: 0, deletedVoice: 0 };
+      // 先装载事件账落好期初：删的是存量轮次（流水上线前的）
+      // 时期初保留、账不变；删带流水的轮次，删完重放回退。
+      const ledger = await loadDesireLedger(ctx);
       const replySegments = parseSegments(turn.segments) ?? [];
       const needles = [
         ...turn.userText.split("\n").map((line) => line.trim()).filter(Boolean),
@@ -1753,15 +2003,22 @@ export const Actions = {
         );
       const [first, ...rest] = statements;
       if (first) await db.batch([first, ...rest]);
+      // 这一轮的结算流水已随记录删除：重放剩余流水，账目与
+      // 感受回退到没有这一轮的样子，缓存与后续快照一并改写。
+      await replayDesireLedger(ctx, ledger.opening);
       await Promise.all(voiceToDelete.map((row) => ctx.blobs.delete(row.blobKey).catch(() => {})));
-      // 语音耗时报告里带这一轮编号的也清掉，不留引用。
+      // 语音耗时报告里带这一轮编号的也清掉，不留引用（开场
+      // 的打点标的是 opening:<开场id>:，一并认）。
+      const timingMarks = [`turn:${turn.id}:`];
+      if (turn.openingId !== null) timingMarks.push(`opening:${turn.openingId}:`);
       const rawTimings = await loadSetting(ctx, "voice_timings");
-      if (rawTimings?.includes(`turn:${turn.id}:`)) {
+      if (rawTimings && timingMarks.some((mark) => rawTimings.includes(mark))) {
         try {
           const parsed: unknown = JSON.parse(rawTimings);
           if (Array.isArray(parsed)) {
             const kept = parsed.filter(
-              (report): report is string => typeof report === "string" && !report.includes(`turn:${turn.id}:`),
+              (report): report is string =>
+                typeof report === "string" && !timingMarks.some((mark) => report.includes(mark)),
             );
             await saveSetting(ctx, "voice_timings", JSON.stringify(kept));
           }
@@ -1780,13 +2037,119 @@ export const Actions = {
 
   clearHistory: defineAction({
     description: fillTemplate(pack.clearHistoryDescription, { name: character.name }),
-    request: z.object({}),
-    response: z.object({ ok: z.boolean() }),
-    async handler(ctx) {
+    // 范围三项各自可选：一个都不传是旧调用，只清聊天记录；
+    // 传了任何一项就按勾选走，没传的项一律保留。欲望账不在
+    // 勾选项里——结算流水记在每轮上，清聊天记录时流水随记录
+    // 一起没、账回初始；只清记忆/近况时账原样保留。
+    request: z.object({
+      history: z.boolean().optional(),
+      memories: z.boolean().optional(),
+      shared: z.boolean().optional(),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      cleared: z.object({
+        history: z.boolean(),
+        memories: z.boolean(),
+        shared: z.boolean(),
+      }),
+      deleted: z.object({
+        turns: z.number(),
+        openings: z.number(),
+        voice: z.number(),
+        memories: z.number(),
+        shared: z.number(),
+      }),
+    }),
+    async handler(ctx, args) {
+      const scopeGiven =
+        args.history !== undefined || args.memories !== undefined || args.shared !== undefined;
+      const scope = {
+        history: scopeGiven ? args.history === true : true,
+        memories: args.memories === true,
+        shared: args.shared === true,
+      };
+      const deleted = { turns: 0, openings: 0, voice: 0, memories: 0, shared: 0 };
+      if (!scope.history && !scope.memories && !scope.shared) {
+        return { ok: false, cleared: scope, deleted };
+      }
       const db = ctx.db<typeof schema>();
-      await db.delete(schema.turns);
-      await db.delete(schema.openings);
-      return { ok: true };
+      const statements: BatchItem<"sqlite">[] = [];
+      let voiceRows: (typeof schema.voiceCache.$inferSelect)[] = [];
+      if (scope.history) {
+        // 先数清要删的，再整批删：聊天记录连同对应语音缓存与
+        // 语音耗时报告（报告里带轮次编号）一起走，不留引用。
+        const [turnRows, openingRows, cachedVoice] = await Promise.all([
+          db.select({ id: schema.turns.id }).from(schema.turns),
+          db.select({ id: schema.openings.id }).from(schema.openings),
+          db.select().from(schema.voiceCache),
+        ]);
+        deleted.turns = turnRows.length;
+        deleted.openings = openingRows.length;
+        deleted.voice = cachedVoice.length;
+        voiceRows = cachedVoice;
+        // 欲望账随聊天记录一起回初始：流水记在每轮上、随记录
+        // 删除，期初与缓存重置为初始账（32 / 忍耐极限重新随机
+        // 85〜100 / 70 / 0，感受与簿记清零）；时区是环境不是
+        // 账，沿用账里记着的那个。
+        const previous = await loadDesireState(ctx);
+        const initial = initialDesireState(Date.now(), previous?.timezone ?? undefined);
+        const initialJson = JSON.stringify(initial);
+        const openingJson = JSON.stringify(openingBalanceOf(initial));
+        statements.push(
+          db.delete(schema.turns),
+          db.delete(schema.openings),
+          db.delete(schema.voiceCache),
+          db.delete(schema.settings).where(eq(schema.settings.key, "voice_timings")),
+          db
+            .insert(schema.settings)
+            .values({ key: "desire_state", value: initialJson })
+            .onConflictDoUpdate({ target: schema.settings.key, set: { value: initialJson } }),
+          db
+            .insert(schema.settings)
+            .values({ key: "desire_opening_balance", value: openingJson })
+            .onConflictDoUpdate({ target: schema.settings.key, set: { value: openingJson } }),
+        );
+      }
+      if (scope.memories) {
+        const rows = await db.select({ id: schema.memories.id }).from(schema.memories);
+        deleted.memories = rows.length;
+        statements.push(db.delete(schema.memories));
+      }
+      if (scope.shared) {
+        const rows = await db.select({ id: schema.sharedMemories.id }).from(schema.sharedMemories);
+        deleted.shared = rows.length;
+        // 共享近况与背景整套清：近况条目、背景文件/常驻核心/
+        // 目录索引，连同步状态与旧形态的键一并清掉，下次同步
+        // 送进来不会被哈希或新鲜度门挡住。档案与声音选择不动。
+        statements.push(
+          db.delete(schema.sharedMemories),
+          db
+            .delete(schema.settings)
+            .where(
+              inArray(schema.settings.key, [
+                "shared_synced_at",
+                "shared_sync_requested_at",
+                "background_file",
+                "background_file_synced_at",
+                "background_file_hash",
+                "background_core",
+                "background_core_archive_hash",
+                "background_index",
+                "sync_bundle",
+                "sync_bundle_synced_at",
+                "memory_file",
+                "memory_file_synced_at",
+              ]),
+            ),
+        );
+      }
+      const [first, ...rest] = statements;
+      if (first) await db.batch([first, ...rest]);
+      if (voiceRows.length) {
+        await Promise.all(voiceRows.map((row) => ctx.blobs.delete(row.blobKey).catch(() => {})));
+      }
+      return { ok: true, cleared: scope, deleted };
     },
   }),
 } satisfies ActionsModule;

@@ -4,7 +4,7 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { api } from "../api";
 import { faceOf, pack } from "../pack";
-import { bubblesOf, talk, useTalk, type TalkState, type Turn } from "../core/talk";
+import { bubblesOf, talk, useTalk, type ClearScope, type TalkState, type Turn } from "../core/talk";
 import { ICONS } from "./icons";
 import { SCENE_CHOICES, type SceneChoice } from "./scene";
 
@@ -39,17 +39,27 @@ function Reply({
   speaking,
   busy,
   onReplay,
+  onDelete,
 }: {
   turn: Turn;
   speaking: boolean;
   busy: boolean;
   onReplay: () => void;
+  /** 开场轮没有用户文字那一行，删除入口放在她的回应旁；普通轮次不传。 */
+  onDelete?: () => void;
 }) {
   if (!turn.segments) {
     return (
-      <p className="hint">
-        {turn.error ? pack.copy.replyFailed.replace("{{error}}", turn.error) : pack.copy.replyMissing}
-      </p>
+      <div>
+        <p className="hint">
+          {turn.error ? pack.copy.replyFailed.replace("{{error}}", turn.error) : pack.copy.replyMissing}
+        </p>
+        {onDelete && (
+          <button className="button small delete-turn" aria-label="删除这段开场" onClick={onDelete}>
+            删除
+          </button>
+        )}
+      </div>
     );
   }
   return (
@@ -64,21 +74,28 @@ function Reply({
             那一帧不会先闪完整文字；播放中再打开面板，按钮是
             停止。连续对话进行中（她在说/生成/还有没被接住的话）
             重播禁用，不打断对话。 */}
-        <button
-          className="button small"
-          disabled={busy && !speaking}
-          onClick={() => {
-            if (speaking) {
-              talk.stop();
-            } else {
-              talk.replay(turn.id);
-              onReplay();
-            }
-          }}
-        >
-          {speaking ? ICONS.stop : ICONS.play}
-          {speaking ? "停一下" : "再看一遍"}
-        </button>
+        <div className="reply-actions">
+          <button
+            className="button small"
+            disabled={busy && !speaking}
+            onClick={() => {
+              if (speaking) {
+                talk.stop();
+              } else {
+                talk.replay(turn.id);
+                onReplay();
+              }
+            }}
+          >
+            {speaking ? ICONS.stop : ICONS.play}
+            {speaking ? "停一下" : "再看一遍"}
+          </button>
+          {onDelete && (
+            <button className="button small delete-turn" aria-label="删除这段开场" onClick={onDelete}>
+              删除
+            </button>
+          )}
+        </div>
       </div>
     </div>
   );
@@ -87,7 +104,8 @@ function Reply({
 export function LogPanel({ state, onClose }: { state: TalkState; onClose: () => void }) {
   const end = useRef<HTMLDivElement | null>(null);
   const last = state.turns.at(-1);
-  // 删除某条用户文字：先在原地确认，确认后她对应的回应、源自
+  // 删除一轮：普通轮次删用户文字那行，开场轮删她回应旁的入口；
+  // 先在原地确认，确认后对应的回应（开场连开场记录）、源自
   // 这一轮的记忆与引用一并删掉（talk.deleteTurn）。
   const [confirmingId, setConfirmingId] = useState<number | null>(null);
   const [deletingId, setDeletingId] = useState<number | null>(null);
@@ -130,7 +148,9 @@ export function LogPanel({ state, onClose }: { state: TalkState; onClose: () => 
               <span>
                 {deleteFailedId === turn.id
                   ? "没删掉，再试一次？"
-                  : `删掉这条？${state.characterName}的回应和相关记忆也会一起删。`}
+                  : turn.kind === "opening"
+                    ? "删掉这段开场？相关记忆也会一起删。"
+                    : `删掉这条？${state.characterName}的回应和相关记忆也会一起删。`}
               </span>
               <button
                 className="button small danger"
@@ -157,6 +177,14 @@ export function LogPanel({ state, onClose }: { state: TalkState; onClose: () => 
               state.userBubbles.some((b) => b.status !== "leaving")
             }
             onReplay={onClose}
+            onDelete={
+              turn.kind === "opening" && confirmingId !== turn.id
+                ? () => {
+                    setConfirmingId(turn.id);
+                    setDeleteFailedId(null);
+                  }
+                : undefined
+            }
           />
         </article>
       ))}
@@ -583,23 +611,105 @@ function ArchivePage({ onClose }: { onClose: () => void }) {
 
 // ---------- 设置 ----------
 
-function ClearHistory() {
+const DEFAULT_CLEAR_SCOPE: ClearScope = { history: true, memories: false, shared: false };
+
+/**
+ * 清空与重置：三项范围可勾选，默认只勾聊天记录，其余默认不
+ * 勾、要用户显式选。每次打开都回到默认勾选，免得上次多勾的
+ * 项悄悄留着；确认一步，勾选的不可恢复、没勾的原样保留。
+ */
+function ClearHistory({ onCleared }: { onCleared: (scope: ClearScope) => void }) {
+  const { characterName } = useTalk();
   const [asking, setAsking] = useState(false);
+  const [scope, setScope] = useState<ClearScope>(DEFAULT_CLEAR_SCOPE);
+  const [busy, setBusy] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const [done, setDone] = useState(false);
+  const options: { key: keyof ClearScope; label: string; desc: string }[] = [
+    {
+      key: "history",
+      label: "聊天记录",
+      desc: `你们说过的话、${characterName}的开场和对应语音缓存一起删；她的状态账随记录回到初始。`,
+    },
+    {
+      key: "memories",
+      label: `${characterName}记住的事`,
+      desc: "聊天里记下的事全部忘掉。",
+    },
+    {
+      key: "shared",
+      label: "共享近况与背景",
+      desc: "同步进来的近况、背景文件、常驻核心和目录索引一起清；下次同步会重新送入。",
+    },
+  ];
+  const anyChecked = options.some((option) => scope[option.key]);
+  async function confirm() {
+    setBusy(true);
+    setFailed(false);
+    const ok = await talk.clearHistory(scope);
+    setBusy(false);
+    if (ok) {
+      setAsking(false);
+      setDone(true);
+      onCleared(scope);
+    } else {
+      setFailed(true);
+    }
+  }
   if (!asking) {
     return (
-      <button className="button" onClick={() => setAsking(true)}>
-        清空聊天记录
-      </button>
+      <>
+        <button
+          className="button"
+          onClick={() => {
+            setScope(DEFAULT_CLEAR_SCOPE);
+            setFailed(false);
+            setDone(false);
+            setAsking(true);
+          }}
+        >
+          选择清空范围
+        </button>
+        {done && (
+          <p className="hint" role="status">
+            已清空所选。
+          </p>
+        )}
+      </>
     );
   }
   return (
-    <div className="choices">
-      <button className="button danger" onClick={() => void talk.clearHistory().then(() => setAsking(false))}>
-        全部清空
-      </button>
-      <button className="button" onClick={() => setAsking(false)}>
-        算了
-      </button>
+    <div className="clear-scope">
+      {options.map((option) => (
+        <label key={option.key} className="clear-option">
+          <input
+            type="checkbox"
+            aria-label={option.label}
+            checked={scope[option.key]}
+            disabled={busy}
+            onChange={(e) => setScope((old) => ({ ...old, [option.key]: e.target.checked }))}
+          />
+          <span>
+            <strong>{option.label}</strong>
+            <small>{option.desc}</small>
+          </span>
+        </label>
+      ))}
+      <p className="hint">
+        {failed
+          ? "没清掉，再试一次？"
+          : anyChecked
+            ? "勾选的范围清空后不可恢复；没勾的原样保留。"
+            : "至少勾选一项。"}
+      </p>
+      <div className="choices">
+        <button className="button danger" disabled={busy || !anyChecked} onClick={() => void confirm()}>
+          {busy ? "清空中…" : "确认清空所选"}
+        </button>
+        <button className="button" disabled={busy} onClick={() => setAsking(false)}>
+          算了
+        </button>
+      </div>
     </div>
   );
 }
@@ -607,11 +717,12 @@ function ClearHistory() {
 /** 最近一轮语音耗时分解：页面每条气泡打点汇总后存回服务端，
  *  这里读最新一份，慢在哪一步（回复生成/合成/预加载/出声）
  *  一眼可见。默认折叠不占设置版面，展开时才读。 */
-function VoiceTiming() {
+function VoiceTiming({ refreshKey }: { refreshKey: number }) {
   const [open, setOpen] = useState(false);
   const [lines, setLines] = useState<string[] | null>(null);
   useEffect(() => {
     if (!open) return;
+    setLines(null);
     let live = true;
     void api
       .getVoiceTimings({})
@@ -642,7 +753,8 @@ function VoiceTiming() {
     return () => {
       live = false;
     };
-  }, [open]);
+    // refreshKey：聊天记录刚清空（耗时报告随之删掉）时重读，不留旧报告。
+  }, [open, refreshKey]);
   return (
     <div className="setting">
       <div className="setting-head">
@@ -681,6 +793,7 @@ export function SettingsPanel({
   onClose: () => void;
 }) {
   const [archiveOpen, setArchiveOpen] = useState(false);
+  const [timingRefreshKey, setTimingRefreshKey] = useState(0);
   const { soundEnabled } = useTalk();
   return (
     <>
@@ -697,7 +810,7 @@ export function SettingsPanel({
             </button>
           </div>
         </div>
-        <VoiceTiming />
+        <VoiceTiming refreshKey={timingRefreshKey} />
         <div className="setting">
           <h3>角色档案</h3>
           <p>{pack.copy.settingsArchiveDesc}</p>
@@ -717,9 +830,13 @@ export function SettingsPanel({
           </div>
         </div>
         <div className="setting">
-          <h3>聊天记录</h3>
+          <h3>清空与重置</h3>
           <p>{pack.copy.clearHistoryDesc}</p>
-          <ClearHistory />
+          <ClearHistory
+            onCleared={(scope) => {
+              if (scope.history) setTimingRefreshKey((key) => key + 1);
+            }}
+          />
         </div>
       </Panel>
       {archiveOpen && <ArchivePage onClose={() => setArchiveOpen(false)} />}

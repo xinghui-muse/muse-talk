@@ -261,6 +261,7 @@ export const CSS = pack.themeCss + `
 .said-row { display: flex; align-items: flex-start; justify-content: flex-end; gap: 8px; }
 .said-row .said { margin-left: 0; min-width: 0; }
 .delete-turn { flex: none; }
+.reply-actions { display: flex; gap: 8px; }
 .delete-confirm { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 13px; color: var(--muted); }
 .reply { display: flex; align-items: flex-start; gap: 10px; max-width: 94%; }
 .reply .face { position: relative; width: 36px; height: 36px; flex: none; overflow: hidden; border-radius: 50%; }
@@ -280,7 +281,16 @@ export const CSS = pack.themeCss + `
 .setting h3 { font-weight: 700; }
 .setting p { color: var(--muted); font-size: 13px; }
 .setting > .button, .setting > .choices, .segments { margin-top: 10px; }
-.choices { display: flex; gap: 8px; }
+.choices { display: flex; flex-wrap: wrap; gap: 8px; }
+/* 清空范围勾选：整行可点，勾选框与标题对齐、说明在标题下。 */
+.clear-scope { width: 100%; margin-top: 6px; }
+.clear-option { display: flex; align-items: flex-start; gap: 10px; padding: 10px 0; border-bottom: 1px solid var(--line); cursor: pointer; }
+.clear-option input { flex: none; width: 20px; height: 20px; margin: 2px 0 0; accent-color: var(--accent); }
+.clear-option span { display: grid; gap: 1px; min-width: 0; }
+.clear-option strong { font-size: 14px; line-height: 1.45; }
+.clear-option small { color: var(--muted); font-size: 13px; line-height: 1.55; }
+.clear-scope .hint { padding: 10px 0 0; }
+.clear-scope .choices { margin-top: 10px; }
 .segments { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; width: 100%; padding: 4px; border-radius: 14px; background: var(--fill); }
 .segments button { min-height: 38px; border-radius: 10px; font-size: 14px; transition: background 0.2s; }
 .segments button[aria-pressed="true"] { background: var(--accent); color: var(--on-accent); font-weight: 700; }
