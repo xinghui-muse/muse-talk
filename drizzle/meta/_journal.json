@@ -71,6 +71,20 @@
       "when": 1798618064070,
       "tag": "0011_add_desire_event_ledger",
       "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "6",
+      "when": 1798630786331,
+      "tag": "0012_add_chat_episodes",
+      "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "6",
+      "when": 1798632911098,
+      "tag": "0013_add_desire_adjustments",
+      "breakpoints": true
     }
   ]
 }

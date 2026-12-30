@@ -8,7 +8,7 @@ import { useCallback, useEffect, useState } from "react";
 import { ChatPerson } from "../chat/ChatPerson";
 import { faceOf, pack } from "../pack";
 import { sound } from "../core/sound";
-import { EMOTIONS, talk, useTalk, type Mood } from "../core/talk";
+import { EMOTIONS, loadLogView, talk, useTalk, type Mood } from "../core/talk";
 import { Composer } from "./Composer";
 import { ICONS } from "./icons";
 import { LogPanel, MemoryPanel, SettingsPanel } from "./panels";
@@ -36,8 +36,15 @@ function statusOf(state: { mood: Mood; waitingFor: string | null; listening: boo
 export function Skin() {
   const state = useTalk();
   const { scene, choice, choose } = useScene();
-  const [panel, setPanel] = useState<PanelName | null>(null);
-  const close = useCallback(() => setPanel(null), []);
+  // 刷新无感：「聊过的话」上次离开时还开着，回来就还开着并
+  // 回到原来的页数与滚动位置（LogPanel 按存档恢复）；手动开关
+  // 过一次之后就不再算恢复打开。
+  const [logRestored, setLogRestored] = useState(() => loadLogView()?.open === true);
+  const [panel, setPanel] = useState<PanelName | null>(() => (logRestored ? "log" : null));
+  const close = useCallback(() => {
+    setLogRestored(false);
+    setPanel(null);
+  }, []);
 
   useEffect(() => {
     document.title = pack.identity.title;
@@ -115,7 +122,10 @@ export function Skin() {
               className="round glass"
               aria-label={label}
               aria-expanded={panel === name}
-              onClick={() => setPanel(panel === name ? null : name)}
+              onClick={() => {
+                setLogRestored(false);
+                setPanel(panel === name ? null : name);
+              }}
             >
               {ICONS[name]}
             </button>
@@ -135,7 +145,7 @@ export function Skin() {
       />
       <Composer state={state} />
 
-      {panel === "log" && <LogPanel state={state} onClose={close} />}
+      {panel === "log" && <LogPanel state={state} restored={logRestored} onClose={close} />}
       {panel === "memory" && <MemoryPanel onClose={close} />}
       {panel === "settings" && (
         <SettingsPanel scene={choice} onScene={choose} onClose={close} />

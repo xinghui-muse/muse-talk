@@ -102,9 +102,35 @@ function voiceKeyOf(turn: Pick<Turn, "id" | "kind" | "openingId">, seq: number):
 }
 
 /**
+ * 一条手动调整标记（欲望张力账本条目在「聊过的话」里的样子）：
+ * 不是聊天轮次，按时刻插进时间线；删掉它账本重放回退。
+ */
+export type DesireAdjustmentMarker = {
+  id: number;
+  createdAt: string;
+  changes: Partial<
+    Record<"desire" | "restraint" | "threshold" | "afterglow", { from: number; to: number }>
+  >;
+};
+
+/** 调整标记合并去重按时刻升序（最近窗口与翻出来的更早标记同一列）。 */
+function mergeMarkers(
+  existing: DesireAdjustmentMarker[],
+  incoming: DesireAdjustmentMarker[],
+): DesireAdjustmentMarker[] {
+  const byId = new Map<number, DesireAdjustmentMarker>();
+  for (const marker of existing) byId.set(marker.id, marker);
+  for (const marker of incoming) byId.set(marker.id, marker);
+  return [...byId.values()].sort(
+    (a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt) || a.id - b.id,
+  );
+}
+
+/**
  * 清空范围：聊天记录 / 她记住的事 / 共享近况与背景，三项各自
- * 勾选。欲望账不在其中——结算流水记在每轮上，清聊天记录时
- * 账随记录回初始，删单轮时重放回退。
+ * 勾选。欲望账不在其中——结算流水记在每轮上、手动调整条目
+ * 单独存，清聊天记录时一并清、账回初始，删单轮或删调整条
+ * 目时重放回退。
  */
 export type ClearScope = {
   history: boolean;
@@ -131,7 +157,21 @@ export type UserBubble = {
 
 export type TalkState = {
   loaded: boolean;
+  /** 最近 40 轮（getState 的窗口），舞台与连续对话认这份。 */
   turns: Turn[];
+  /** 「聊过的话」往前翻出来的更早轮次，按 id 升序拼在 turns
+   *  前面显示；与 turns 同待遇（重播、删除走同一通路）。 */
+  olderTurns: Turn[];
+  /** 已加载的最早内容之前还有没有更早的轮次或调整标记（翻页入口显不显示）。 */
+  hasOlderTurns: boolean;
+  /** 手动调整标记（最近窗口加翻出来的更早的），与轮次同一时间线。 */
+  adjustments: DesireAdjustmentMarker[];
+  /** 往前翻过页（哪怕翻到的只有调整标记），「已经是最早的了」认它。 */
+  olderLoaded: boolean;
+  /** 正在往前翻一页。 */
+  olderLoading: boolean;
+  /** 上一页没翻出来，入口原地可重试，已显示的不动。 */
+  olderFailed: boolean;
   mood: Mood;
   waitingFor: WaitingFor;
   emotion: Emotion;
@@ -297,6 +337,61 @@ type PlayJob = {
 };
 
 const OUTBOX_KEY = pack.storageKeys.outbox;
+const LOG_VIEW_KEY = pack.storageKeys.logView;
+
+/**
+ * 「聊过的话」面板的界面状态，存本地随走随存：刷新或外壳重载
+ * 后面板还开着、翻到哪一页、停在哪一轮附近，原样回来。anchor
+ * 是滚动时视口顶部那一轮的 id 与它顶边相对面板视口顶的偏移
+ * （负数表示那一轮已被滚过去一截）；nearBottom 表示当时贴在
+ * 底部，恢复时直接回底部、跟着最新走。oldestId 是已翻到的
+ * 最早一轮，恢复时按它把页补齐；没翻过页为 null。
+ */
+export type LogViewState = {
+  open: boolean;
+  oldestId: number | null;
+  anchorId: number | null;
+  anchorOffset: number;
+  nearBottom: boolean;
+  /** 已翻到最早（更早的只有调整标记时 oldestId 不变，靠它恢复补页）。 */
+  reachedEarliest?: boolean;
+};
+
+export function loadLogView(): LogViewState | null {
+  try {
+    const raw = localStorage.getItem(LOG_VIEW_KEY);
+    if (!raw) return null;
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object") return null;
+    const p = parsed as Partial<LogViewState>;
+    return {
+      open: p.open === true,
+      oldestId: typeof p.oldestId === "number" ? p.oldestId : null,
+      anchorId: typeof p.anchorId === "number" ? p.anchorId : null,
+      anchorOffset: typeof p.anchorOffset === "number" ? p.anchorOffset : 0,
+      nearBottom: p.nearBottom === true,
+      reachedEarliest: p.reachedEarliest === true,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function saveLogView(view: LogViewState) {
+  try {
+    localStorage.setItem(LOG_VIEW_KEY, JSON.stringify(view));
+  } catch {
+    // 存不了就只在本次页面内保持。
+  }
+}
+
+export function clearLogView() {
+  try {
+    localStorage.removeItem(LOG_VIEW_KEY);
+  } catch {
+    // 清不掉也无妨，恢复时锚点对不上会回落到底部。
+  }
+}
 
 /**
  * 这一轮连说的本地存档：段落、已清行数、她已说出口的响应、
@@ -444,6 +539,12 @@ class TalkStore {
     this.state = {
       loaded: false,
       turns: [],
+      olderTurns: [],
+      hasOlderTurns: false,
+      adjustments: [],
+      olderLoaded: false,
+      olderLoading: false,
+      olderFailed: false,
       mood: "idle",
       waitingFor: null,
       emotion: "neutral",
@@ -663,6 +764,10 @@ class TalkStore {
       this.set({
         loaded: true,
         turns: state.turns as Turn[],
+        adjustments: mergeMarkers(this.state.adjustments, state.adjustments),
+        // 已翻出更早页时 hasOlderTurns 认已加载的最早内容，
+        // 不被最近窗口的口径覆盖。
+        ...(this.state.olderLoaded ? {} : { hasOlderTurns: state.hasOlderTurns }),
         characterName: state.character.name,
         greeting: state.character.greeting,
       });
@@ -865,11 +970,77 @@ class TalkStore {
     this.scheduleRest();
   }
 
-  /** 开场记入历史后把最新记录拉回来，历史面板立刻能看到、能重播。 */
+  /** 开场记入历史后把最新记录拉回来，历史面板立刻能看到、能重播。
+   *  已翻出的更早页原样留着（与新窗口重叠的轮次面板合并时去重）。 */
   private async refreshTurns() {
     const state = await api.getState({}).catch(() => null);
     if (state)
-      this.set({ turns: state.turns as Turn[], characterName: state.character.name, greeting: state.character.greeting });
+      this.set({
+        turns: state.turns as Turn[],
+        adjustments: mergeMarkers(this.state.adjustments, state.adjustments),
+        ...(this.state.olderLoaded ? {} : { hasOlderTurns: state.hasOlderTurns }),
+        characterName: state.character.name,
+        greeting: state.character.greeting,
+      });
+  }
+
+  /**
+   * 「聊过的话」往前翻一页：以已加载的最早一轮为游标，取它
+   * 之前的一页拼到 olderTurns 前面。失败只标 olderFailed，
+   * 已显示的内容不动，入口原地重试。成功返回 true。
+   */
+  async loadOlderTurns(limit = 40): Promise<boolean> {
+    if (this.state.olderLoading) return false;
+    const cursor = this.state.olderTurns[0]?.id ?? this.state.turns[0]?.id;
+    if (cursor === undefined) return false;
+    this.set({ olderLoading: true, olderFailed: false });
+    const page = await api.getOlderTurns({ beforeTurnId: cursor, limit }).catch(() => null);
+    if (!page) {
+      this.set({ olderLoading: false, olderFailed: true });
+      return false;
+    }
+    const known = new Set(this.state.olderTurns.map((t) => t.id));
+    const fresh = (page.turns as Turn[]).filter((t) => !known.has(t.id));
+    this.set({
+      olderTurns: [...fresh, ...this.state.olderTurns].sort((a, b) => a.id - b.id),
+      adjustments: mergeMarkers(this.state.adjustments, page.adjustments),
+      hasOlderTurns: page.hasMore,
+      olderLoaded: true,
+      olderLoading: false,
+    });
+    return true;
+  }
+
+  /**
+   * 刷新恢复：把页补齐到上次翻到的最早一轮（oldestId）为止，
+   * 大页连取、到最早或取完为止；上次已翻到最早（更早的可能
+   * 只有调整标记、oldestId 不变）时补到没有更早为止。中途
+   * 失败停在已补齐的部分，入口留着可重试。补的页数上限防存
+   * 档异常时无限拉取。
+   */
+  async restoreOlderTurns(oldestId: number, toEarliest = false): Promise<void> {
+    for (let pages = 0; pages < 25; pages++) {
+      const current = this.state.olderTurns[0]?.id ?? this.state.turns[0]?.id;
+      if (current === undefined || !this.state.hasOlderTurns) return;
+      if (!toEarliest && current <= oldestId) return;
+      if (!(await this.loadOlderTurns(100))) return;
+    }
+  }
+
+  /** 设置里刚保存一笔手动调整：标记立刻进时间线，不等下次读记录。 */
+  noteAdjustment(marker: DesireAdjustmentMarker) {
+    this.set({ adjustments: mergeMarkers(this.state.adjustments, [marker]) });
+  }
+
+  /**
+   * 删掉一条手动调整标记：服务端删条目并重放账本回退，页面
+   * 这边只把标记从时间线移除，列表位置不动。成功返回 true。
+   */
+  async deleteDesireAdjustment(id: number): Promise<boolean> {
+    const result = await api.deleteDesireAdjustment({ id }).catch(() => null);
+    if (!result?.ok) return false;
+    this.set({ adjustments: this.state.adjustments.filter((marker) => marker.id !== id) });
+    return true;
   }
 
   private openingFallback() {
@@ -1599,7 +1770,10 @@ class TalkStore {
    *  生成、还有没被接住的话）时不重播，面板里按钮也禁用；
    *  重播期间用户照样可以说话排队，回复排在重播后面读。 */
   replay(turnId: number) {
-    const turn = this.state.turns.find((t) => t.id === turnId);
+    // 翻出来的更早轮次同样能重播，与最近轮次同待遇。
+    const turn =
+      this.state.turns.find((t) => t.id === turnId) ??
+      this.state.olderTurns.find((t) => t.id === turnId);
     if (!turn?.segments) return;
     if (this.playingJob || this.playQueue.length || this.round?.generating || this.openingGenerating) return;
     if (this.state.userBubbles.some((b) => b.status !== "leaving")) return;
@@ -1729,7 +1903,17 @@ class TalkStore {
       this.restoreLastTurn();
       return false;
     }
-    this.set({ turns: [] });
+    // 记录清空，翻出的更早页与面板位置存档一并清，不留指向
+    // 已删轮次的锚点。
+    clearLogView();
+    this.set({
+      turns: [],
+      olderTurns: [],
+      hasOlderTurns: false,
+      adjustments: [],
+      olderLoaded: false,
+      olderFailed: false,
+    });
     void this.opening();
     return true;
   }
@@ -1743,12 +1927,18 @@ class TalkStore {
    * 回到安静状态；删旧开场不动舞台上正在呈现的内容。
    */
   async deleteTurn(turnId: number): Promise<boolean> {
-    const turn = this.state.turns.find((t) => t.id === turnId);
+    // 翻出来的更早轮次同样能删，级联走服务端同一通路。
+    const turn =
+      this.state.turns.find((t) => t.id === turnId) ??
+      this.state.olderTurns.find((t) => t.id === turnId);
     const openingId = turn?.kind === "opening" ? turn.openingId : null;
     const wasLast = this.state.turns.at(-1)?.id === turnId;
     const result = await api.deleteTurn({ turnId }).catch(() => null);
     if (!result?.ok) return false;
-    this.set({ turns: this.state.turns.filter((t) => t.id !== turnId) });
+    this.set({
+      turns: this.state.turns.filter((t) => t.id !== turnId),
+      olderTurns: this.state.olderTurns.filter((t) => t.id !== turnId),
+    });
     const round = this.round;
     if (round && round.turnId === turnId) {
       round.stopped = true;

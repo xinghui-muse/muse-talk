@@ -14,19 +14,23 @@
 // 页面靠轮询拿回复，多条气泡逐条轮询到、逐条播放。
 import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
 import { privileged } from "@space/privileged";
-import { asc, desc, eq, inArray, isNotNull, ne } from "drizzle-orm";
+import { and, asc, desc, eq, gte, inArray, isNotNull, lt, lte, ne, or, sql } from "drizzle-orm";
 import type { BatchItem } from "drizzle-orm/batch";
 import { fillTemplate, pack } from "./pack";
 import {
+  applyDesireAdjustment,
   decayedDesireState,
+  desireStageOf,
   initialDesireState,
   openingBalanceOf,
+  parseDesireAdjustment,
   parseDesireEvent,
   parseDesireState,
   parseOpeningBalance,
   replayDesire,
   settleDesire,
   snapshotOf,
+  type DesireAdjustment,
   type DesireEvent,
   type DesireOpeningBalance,
   type DesireSettlement,
@@ -44,6 +48,7 @@ import {
 } from "./archive";
 import {
   character,
+  distillationPrompt,
   EMOTIONS,
   isEmotion,
   lastInteractionLabel,
@@ -51,10 +56,35 @@ import {
   replyPrompt,
   syncPrompt,
   type Bubble,
+  type HistoryEntry,
   type LocalTime,
   type PromptContext,
   type Segment,
 } from "./talk";
+import {
+  ancestorsOf,
+  coveringEpisode,
+  deleteEmptyStaleEpisodes,
+  deleteEpisodeSetting,
+  EPISODE_JOB_RUNNING_KEY,
+  EPISODE_LAST_JOB_DATE_KEY,
+  EPISODE_TIMEZONE_KEY,
+  EPISODE_WATERMARK_KEY,
+  gistOf,
+  loadEpisodes,
+  loadEpisodeSetting,
+  localDateKey,
+  parseStringArray,
+  planDistillation,
+  recomputeWatermark,
+  renderEpisodeIndex,
+  residentHistory,
+  saveEpisodeSetting,
+  sourceHashForChildren,
+  sourceHashForTurns,
+  type EpisodeRow,
+  type ResidentEntry,
+} from "./episodes";
 
 const HISTORY_TURNS = 10;
 const MEMORY_LIMIT = 40;
@@ -376,10 +406,13 @@ async function saveSetting(ctx: Ctx, key: string, value: string) {
 /**
  * 欲望张力事件账（机制见 desire.ts）：每轮正式回复/开场结算
  * 落一笔流水在该轮记录的 desire_event 上（开场在 openings 与
- * turns 开场轮各一份镜像，key 同为 opening:<id>），settings
- * 键 desire_state 是最后一笔快照的缓存、提示词读缓存，键
- * desire_opening_balance 是期初快照。只在空间数据库里，不进
- * 背景同步、共享记忆，界面不显示。默认开启、无需配置。
+ * turns 开场轮各一份镜像，key 同为 opening:<id>），主人手动
+ * 调整落一笔条目在 desire_adjustments 表，两者同一时间线重
+ * 放。settings 键 desire_state 是最后一笔快照的缓存、提示词
+ * 读缓存，键 desire_opening_balance 是期初快照。只在空间数
+ * 据库里，不进背景同步、共享记忆；设置面板可查看与编辑，
+ * 「聊过的话」里调整条目以安静标记出现、可删回退。默认开
+ * 启、无需配置。
  */
 type DesireLedgerEntry = {
   event: DesireEvent;
@@ -391,9 +424,28 @@ type DesireLedgerEntry = {
 type DesireLedger = {
   opening: DesireOpeningBalance;
   entries: DesireLedgerEntry[];
+  adjustments: DesireAdjustment[];
   /** 当前缓存状态（最后一笔快照派生）。 */
   state: DesireState;
 };
+
+/** 全部手动调整条目，按调整时刻升序。 */
+async function loadDesireAdjustments(ctx: Ctx): Promise<DesireAdjustment[]> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select()
+    .from(schema.desireAdjustments)
+    .orderBy(asc(schema.desireAdjustments.createdAt), asc(schema.desireAdjustments.id));
+  return rows.flatMap((row) => {
+    const adjustment = parseDesireAdjustment(
+      row.id,
+      row.createdAt.getTime(),
+      row.changes,
+      row.snapshot,
+    );
+    return adjustment ? [adjustment] : [];
+  });
+}
 
 /** 收集全部流水：turns 与 openings 两处按 key 去重，位置都记下。 */
 async function loadDesireEntries(ctx: Ctx): Promise<DesireLedgerEntry[]> {
@@ -445,29 +497,41 @@ async function saveOpeningBalance(ctx: Ctx, opening: DesireOpeningBalance) {
  * - 缓存丢了：从期初重放流水重建。
  */
 async function loadDesireLedger(ctx: Ctx, timezone?: string): Promise<DesireLedger> {
-  const [openingRaw, cached, entries] = await Promise.all([
+  const [openingRaw, cached, entries, adjustments] = await Promise.all([
     loadSetting(ctx, "desire_opening_balance"),
     loadDesireState(ctx),
     loadDesireEntries(ctx),
+    loadDesireAdjustments(ctx),
   ]);
   let opening = parseOpeningBalance(openingRaw);
   if (!opening) {
-    if (!entries.length) {
+    if (!entries.length && !adjustments.length) {
       opening = openingBalanceOf(cached ?? initialDesireState(Date.now(), timezone));
     } else {
-      const first = [...entries].sort((a, b) => a.event.settledAt - b.event.settledAt)[0];
-      const base = initialDesireState(first?.event.settledAt ?? Date.now(), timezone);
-      if (first) base.threshold = first.event.snapshot.threshold;
+      const firstEvent = [...entries].sort((a, b) => a.event.settledAt - b.event.settledAt)[0];
+      const firstAdjustment = adjustments[0];
+      const firstAt = Math.min(
+        firstEvent?.event.settledAt ?? Number.POSITIVE_INFINITY,
+        firstAdjustment?.adjustedAt ?? Number.POSITIVE_INFINITY,
+      );
+      const base = initialDesireState(
+        Number.isFinite(firstAt) ? firstAt : Date.now(),
+        timezone,
+      );
+      base.threshold =
+        firstAdjustment && (!firstEvent || firstAdjustment.adjustedAt <= firstEvent.event.settledAt)
+          ? firstAdjustment.snapshot.threshold
+          : (firstEvent?.event.snapshot.threshold ?? base.threshold);
       opening = openingBalanceOf(base);
     }
     await saveOpeningBalance(ctx, opening);
   }
   let state = cached;
   if (!state) {
-    state = replayDesire(opening, entries.map((entry) => entry.event)).state;
+    state = replayDesire(opening, entries.map((entry) => entry.event), adjustments).state;
     await saveDesireState(ctx, state);
   }
-  return { opening, entries, state };
+  return { opening, entries, adjustments, state };
 }
 
 /**
@@ -552,8 +616,15 @@ async function settleDesireFromBubble(
  * 期初保留、账不变）。
  */
 async function replayDesireLedger(ctx: Ctx, opening: DesireOpeningBalance): Promise<void> {
-  const entries = await loadDesireEntries(ctx);
-  const { state, events } = replayDesire(opening, entries.map((entry) => entry.event));
+  const [entries, adjustments] = await Promise.all([
+    loadDesireEntries(ctx),
+    loadDesireAdjustments(ctx),
+  ]);
+  const { state, events } = replayDesire(
+    opening,
+    entries.map((entry) => entry.event),
+    adjustments,
+  );
   const byKey = new Map(entries.map((entry) => [entry.event.key, entry]));
   const db = ctx.db<typeof schema>();
   const statements: BatchItem<"sqlite">[] = [
@@ -575,6 +646,74 @@ async function replayDesireLedger(ctx: Ctx, opening: DesireOpeningBalance): Prom
   }
   const [first, ...rest] = statements;
   if (first) await db.batch([first, ...rest]);
+}
+
+/** 设置面板「她此刻的状态」的读数：懒衰减后的四属性、阶段与她写下的感受。 */
+const desireStateSchema = z.object({
+  desire: z.number(),
+  restraint: z.number(),
+  threshold: z.number(),
+  afterglow: z.number(),
+  stage: z.enum(["calm", "warming", "aching", "wavering", "limit"]),
+  afterglowHigh: z.boolean(),
+  feeling: z.string(),
+  feelingAt: z.string().nullable(),
+  cooldownUntil: z.string().nullable(),
+});
+
+function desireStateView(state: DesireState, now = Date.now()) {
+  const decayed = decayedDesireState(state, now);
+  const { stage, afterglowHigh } = desireStageOf(snapshotOf(decayed));
+  return {
+    desire: decayed.desire,
+    restraint: decayed.restraint,
+    threshold: decayed.threshold,
+    afterglow: decayed.afterglow,
+    stage,
+    afterglowHigh,
+    feeling: decayed.feeling,
+    feelingAt: decayed.feelingAt ? new Date(decayed.feelingAt).toISOString() : null,
+    cooldownUntil: decayed.cooldownUntil ? new Date(decayed.cooldownUntil).toISOString() : null,
+  };
+}
+
+/** 「聊过的话」里手动调整的安静标记：时刻与改了哪几项（调前→调后）。 */
+const adjustmentMarkerSchema = z.object({
+  id: z.number(),
+  createdAt: z.string(),
+  changes: z.object({
+    desire: z.object({ from: z.number(), to: z.number() }).optional(),
+    restraint: z.object({ from: z.number(), to: z.number() }).optional(),
+    threshold: z.object({ from: z.number(), to: z.number() }).optional(),
+    afterglow: z.object({ from: z.number(), to: z.number() }).optional(),
+  }),
+});
+
+function toAdjustmentMarker(adjustment: DesireAdjustment) {
+  return {
+    id: adjustment.id,
+    createdAt: new Date(adjustment.adjustedAt).toISOString(),
+    changes: adjustment.changes,
+  };
+}
+
+/**
+ * 某个时刻窗口内的调整标记（历史分页与轮次同一时间线）：
+ * [fromMs, beforeMs) 半开区间，fromMs 为 null 表示不限下界
+ * （翻到最早时把最早轮次之前的调整也带出来）。
+ */
+async function loadAdjustmentMarkers(
+  ctx: Ctx,
+  window: { fromMs: number | null; beforeMs: number | null },
+) {
+  const adjustments = await loadDesireAdjustments(ctx);
+  return adjustments
+    .filter(
+      (adjustment) =>
+        (window.fromMs === null || adjustment.adjustedAt >= window.fromMs) &&
+        (window.beforeMs === null || adjustment.adjustedAt < window.beforeMs),
+    )
+    .map(toAdjustmentMarker);
 }
 
 /**
@@ -854,9 +993,15 @@ async function saveBackground(
 /**
  * 开场/聊天提示的常驻部分：精简核心（档案改过则失效）、背景目录
  * 索引（还没有就按现有背景派生并缓存，存量背景不用等下一次同步）、
- * 近况提要。整份背景不进提示，只供 fetchBackground 按需取段。
+ * 近况提要、聊天历史概要索引（背景目录之后，见 episodes.ts）。
+ * 整份背景不进提示，只供 fetchBackground 按需取段；概要卡片的
+ * 原文同样按需调取，索引只给一行标题与一句提要。
  */
-async function loadPromptContext(ctx: Ctx, sections: ArchiveSection[]): Promise<PromptContext> {
+async function loadPromptContext(
+  ctx: Ctx,
+  sections: ArchiveSection[],
+  timezone?: string,
+): Promise<PromptContext> {
   const background = await loadBackground(ctx);
   let index = await loadSetting(ctx, "background_index");
   if (!index?.trim() && background.text) {
@@ -871,7 +1016,100 @@ async function loadPromptContext(ctx: Ctx, sections: ArchiveSection[]): Promise<
     core: coreFresh,
     index: index?.trim() ? index : null,
     shared: shared.map((row) => ({ topic: row.topic, text: row.text })),
+    episodes: await renderEpisodeIndex(ctx, timezone),
   };
+}
+
+/** 常驻选段（episodes.ts）转提示历史条目：原文轮次加省略范围标记。 */
+function toHistoryEntries(resident: ResidentEntry[]): HistoryEntry[] {
+  return resident.map((entry) =>
+    entry.kind === "omitted"
+      ? { omitted: { fromTurnId: entry.fromTurnId, toTurnId: entry.toTurnId, count: entry.count } }
+      : {
+          userText: entry.row.userText,
+          segments: parseSegments(entry.row.segments),
+          at: entry.row.createdAt,
+        },
+  );
+}
+
+/** 提炼任务派发后这么久内算正在跑；超过当它已经死了，日期门放行后可再派。 */
+const EPISODE_JOB_RUNNING_WINDOW = 2 * 60 * 60_000;
+
+/**
+ * 聊天历史提炼的触发检查（设计：docs/CHAT-HISTORY-INDEX.md）：
+ * 只在 startOpening 决定生成新开场之后调用——不重新生成开场
+ * 说明对话还在延续，不检查不触发；回复派发不查。日期门：
+ * 今天本地日期晚于 episode_last_job_date、且规划里有活
+ * （昨天以前未提炼轮次攒够成段、stale 卡待重建、或滚动合并
+ * 到期）、且无正在跑的提炼，才派一趟后台任务。派发前先写
+ * 日期标记，同一天后续新开场不再派；派发没接下清标记可重试，
+ * 任务接下后失败等明天。每天至多一趟，一趟处理全部积压
+ * （上限内分批）。拿不到时区算不了本地日期，不派——未提炼
+ * 轮次继续常驻原文，记忆不断档。
+ */
+async function maybeDispatchDistillation(
+  ctx: Ctx,
+  args: { timezone?: string; todayKey: string | null },
+): Promise<boolean> {
+  if (!args.timezone || !args.todayKey) return false;
+  const lastJobDate = await loadEpisodeSetting(ctx, EPISODE_LAST_JOB_DATE_KEY);
+  if (lastJobDate && lastJobDate >= args.todayKey) return false;
+  const runningAt = Number((await loadEpisodeSetting(ctx, EPISODE_JOB_RUNNING_KEY)) ?? 0) || 0;
+  if (runningAt && Date.now() - runningAt < EPISODE_JOB_RUNNING_WINDOW) return false;
+  const plan = await planDistillation(ctx, { todayKey: args.todayKey, timezone: args.timezone });
+  if (plan.emptyStaleIds.length) await deleteEmptyStaleEpisodes(ctx, plan.emptyStaleIds);
+  if (!plan.hasWork) return false;
+  await saveEpisodeSetting(ctx, EPISODE_LAST_JOB_DATE_KEY, args.todayKey);
+  await saveEpisodeSetting(ctx, EPISODE_JOB_RUNNING_KEY, String(Date.now()));
+  await saveEpisodeSetting(ctx, EPISODE_TIMEZONE_KEY, args.timezone);
+  const { sections } = await loadArchive(ctx);
+  const context = await loadPromptContext(ctx, sections, args.timezone);
+  const prompt = distillationPrompt({
+    name: archiveName(sections),
+    core: context.core,
+    archive: renderArchive(sections),
+    timezone: args.timezone,
+    segments: plan.segments.map((segment) => ({
+      fromTurnId: segment.fromTurnId,
+      toTurnId: segment.toTurnId,
+      rebuild: segment.rebuildOfEpisodeId !== null,
+      turns: segment.turns.map((row) => ({
+        id: row.id,
+        userText: row.userText,
+        segments: parseSegments(row.segments),
+        at: row.createdAt,
+      })),
+    })),
+    rollups: plan.rollups.map((rollup) => ({
+      level: rollup.level,
+      periodLabel: rollup.periodLabel,
+      rebuild: rollup.rebuildOfEpisodeId !== null,
+      children: rollup.children.map((child) => ({
+        id: child.id,
+        title: child.title,
+        summary: child.summary,
+        keywords: parseStringArray(child.keywords),
+        openThreads: parseStringArray(child.openThreads),
+      })),
+    })),
+  });
+  let dispatched = false;
+  try {
+    const result = await ctx.agent.spawnTask(prompt, {
+      expectsAction: "saveChatEpisodes",
+      allowParallel: true,
+    });
+    dispatched = result.ok;
+  } catch {
+    dispatched = false;
+  }
+  if (!dispatched) {
+    if (lastJobDate) await saveEpisodeSetting(ctx, EPISODE_LAST_JOB_DATE_KEY, lastJobDate);
+    else await deleteEpisodeSetting(ctx, EPISODE_LAST_JOB_DATE_KEY);
+    await deleteEpisodeSetting(ctx, EPISODE_JOB_RUNNING_KEY);
+  }
+  return dispatched;
 }
 
 /**
@@ -1021,6 +1259,10 @@ export const Actions = {
     request: z.object({}),
     response: z.object({
       turns: z.array(turnSchema),
+      /** 最近这批之前还有没有更早的轮次或调整标记（「聊过的话」顶部往前翻页的入口显不显示）。 */
+      hasOlderTurns: z.boolean(),
+      /** 这批轮次时间窗口内的手动调整标记，与轮次同一时间线显示。 */
+      adjustments: z.array(adjustmentMarkerSchema),
       character: z.object({ name: z.string(), greeting: z.string() }),
       latestOpening: openingSchema.nullable(),
       /** 上次的声音选择；还没选过为 null，页面用本地记录或默认开。 */
@@ -1032,11 +1274,83 @@ export const Actions = {
       const openings = await db.select().from(schema.openings).orderBy(desc(schema.openings.id)).limit(5);
       const { sections } = await loadArchive(ctx);
       const latestOpening = openings.find((o) => o.segments);
+      const oldestShown = rows.reduce<number | null>(
+        (min, row) => (min === null || row.id < min ? row.id : min),
+        null,
+      );
+      const oldestAt = rows.reduce<number | null>(
+        (min, row) => (min === null || row.createdAt.getTime() < min ? row.createdAt.getTime() : min),
+        null,
+      );
+      const [older] =
+        oldestShown === null
+          ? []
+          : await db
+              .select({ id: schema.turns.id })
+              .from(schema.turns)
+              .where(lt(schema.turns.id, oldestShown))
+              .limit(1);
+      const adjustments = await loadAdjustmentMarkers(ctx, { fromMs: oldestAt, beforeMs: null });
+      const olderAdjustment =
+        oldestAt === null
+          ? false
+          : (await loadDesireAdjustments(ctx)).some((a) => a.adjustedAt < oldestAt);
       return {
         turns: rows.reverse().map(toTurn),
+        hasOlderTurns: older !== undefined || olderAdjustment,
+        adjustments,
         character: { name: archiveName(sections), greeting: archiveGreeting(sections) },
         latestOpening: latestOpening ? toOpening(latestOpening) : null,
         soundEnabled: await loadSoundEnabled(ctx),
+      };
+    },
+  }),
+
+  getOlderTurns: defineAction({
+    description:
+      "「聊过的话」往前翻页：按轮次 id 游标取 beforeTurnId 之前的一页更早轮次（开场轮同样在内），hasMore 表示这一页之前还有更早的；这一页时间窗口内的手动调整标记一并返回、与轮次同一时间线，翻到最早时最早轮次之前的标记也带出来。翻出来的轮次与最近轮次同待遇，重播、删除走同一通路。",
+    request: z.object({
+      beforeTurnId: z.number().int().min(1),
+      limit: z.number().int().min(1).max(200).optional(),
+    }),
+    response: z.object({
+      turns: z.array(turnSchema),
+      adjustments: z.array(adjustmentMarkerSchema),
+      hasMore: z.boolean(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const limit = args.limit ?? 40;
+      // 多取一轮探 hasMore，游标只认 id：删掉已加载范围里的
+      // 轮次不影响下一页的起点，不重不漏。调整标记按时刻切
+      // 窗口：[本页最早轮次时刻, 游标轮次时刻)，与 getState
+      // 的窗口半开衔接；翻到最早（hasMore 为假）下界放开，
+      // 最早轮次之前的标记一并带出，不漏在时间线外。
+      const [cursor] = await db
+        .select({ createdAt: schema.turns.createdAt })
+        .from(schema.turns)
+        .where(eq(schema.turns.id, args.beforeTurnId))
+        .limit(1);
+      const rows = await db
+        .select()
+        .from(schema.turns)
+        .where(lt(schema.turns.id, args.beforeTurnId))
+        .orderBy(desc(schema.turns.id))
+        .limit(limit + 1);
+      const page = rows.slice(0, limit);
+      const hasMore = rows.length > limit;
+      const pageOldestAt = page.reduce<number | null>(
+        (min, row) => (min === null || row.createdAt.getTime() < min ? row.createdAt.getTime() : min),
+        null,
+      );
+      const adjustments = await loadAdjustmentMarkers(ctx, {
+        fromMs: hasMore ? pageOldestAt : null,
+        beforeMs: cursor ? cursor.createdAt.getTime() : null,
+      });
+      return {
+        turns: page.reverse().map(toTurn),
+        adjustments,
+        hasMore,
       };
     },
   }),
@@ -1071,7 +1385,6 @@ export const Actions = {
     response: z.object({ turn: turnSchema }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
-      const allHistory = await db.select().from(schema.turns).orderBy(desc(schema.turns.createdAt), desc(schema.turns.id)).limit(HISTORY_TURNS + 1);
       const memories = await db.select().from(schema.memories).orderBy(asc(schema.memories.id)).limit(MEMORY_LIMIT);
       const texts = args.texts?.length ? args.texts : [args.text];
       const dispatchKind = args.dispatchKind ?? "first";
@@ -1098,7 +1411,16 @@ export const Actions = {
       }
       if (!row) throw new Error("这句话没能保存下来");
       const turnRow = row;
-      const history = allHistory.filter((t) => t.id !== turnRow.id).slice(0, HISTORY_TURNS);
+      // 常驻历史：还没提炼成概要的全部轮次原文（通常是今天聊的，
+      // 上午聊的到下午还在），不足 10 轮补已提炼尾巴，超预算
+      // 中间省略标明；这一轮本身在「这次对方说的话」里，不进历史。
+      const resident = await residentHistory(ctx, { timezone: args.timezone, excludeTurnId: turnRow.id });
+      const [previousTurn] = await db
+        .select()
+        .from(schema.turns)
+        .where(ne(schema.turns.id, turnRow.id))
+        .orderBy(desc(schema.turns.createdAt), desc(schema.turns.id))
+        .limit(1);
       const { sections } = await loadArchive(ctx);
       // 开场白本身就是历史里的一轮（kind 为 opening），已经在 history
       // 里，角色记得自己开场说了什么，回复自然接得上。
@@ -1115,7 +1437,7 @@ export const Actions = {
             }
           : null;
       // 间隔从上一轮算：角色上一句说完（或对方上一句发出）的时刻。
-      const previousAt = history[0]?.repliedAt ?? history[0]?.createdAt;
+      const previousAt = previousTurn?.repliedAt ?? previousTurn?.createdAt;
       const prompt = replyPrompt({
         turnId: turnRow.id,
         userText: texts.join("\n"),
@@ -1127,11 +1449,9 @@ export const Actions = {
           stoppedAgain: args.stoppedAgain ?? false,
           interrupted: args.interrupted ?? [],
         },
-        history: [...history]
-          .reverse()
-          .map((t) => ({ userText: t.userText, segments: parseSegments(t.segments), at: t.createdAt })),
+        history: toHistoryEntries(resident),
         memories: memories.map((m) => m.text),
-        context: await loadPromptContext(ctx, sections),
+        context: await loadPromptContext(ctx, sections, args.timezone),
         archive: renderArchive(sections),
         name: archiveName(sections),
         time,
@@ -1278,13 +1598,15 @@ export const Actions = {
         .returning();
       if (!row) throw new Error("开场没能开始");
       const { sections } = await loadArchive(ctx);
+      // 常驻历史同回复：未提炼轮次全部原文。这次开场先靠常驻
+      // 原文接话（昨天的还没提炼成卡），提炼在开场派发后触发，
+      // 卡片落地后后续回复带上索引。
+      const resident = await residentHistory(ctx, { timezone: args.timezone });
       const prompt = openingPrompt({
         openingId: row.id,
-        history: [...history]
-          .reverse()
-          .map((t) => ({ userText: t.userText, segments: parseSegments(t.segments), at: t.createdAt })),
+        history: toHistoryEntries(resident),
         memories: memories.map((m) => m.text),
-        context: await loadPromptContext(ctx, sections),
+        context: await loadPromptContext(ctx, sections, args.timezone),
         archive: renderArchive(sections),
         name: archiveName(sections),
         time: {
@@ -1317,6 +1639,14 @@ export const Actions = {
         .set({ dispatched: dispatched ? 1 : 0, error })
         .where(eq(schema.openings.id, row.id))
         .returning();
+      // 聊天历史提炼只在这里检查：已经越过 30 分钟早退、决定
+      // 生成新开场了，才判断要不要派每日那一趟（日期门在
+      // maybeDispatchDistillation）。提炼失败不挡开场。
+      const todayKey =
+        args.year && args.month && args.day
+          ? `${args.year}-${String(args.month).padStart(2, "0")}-${String(args.day).padStart(2, "0")}`
+          : localDateKey(new Date(), args.timezone);
+      await maybeDispatchDistillation(ctx, { timezone: args.timezone, todayKey }).catch(() => false);
       return { opening: toOpening(updated ?? row) };
     },
   }),
@@ -1449,16 +1779,74 @@ export const Actions = {
   }),
 
   fetchBackground: defineAction({
-    description: `${character.name}聊天时按需调取背景原文（只读）：sections 按背景目录索引里的节标题取整节（可一次多节），keywords 在整份背景里搜相关段落，searchChat 为 true 时连过去的聊天记录一起搜。常驻核心里没有的旧决定、人物、项目、硬事实或具体数字日期，先自然接话再调这个核对、补一条。`,
+    description: `${character.name}聊天时按需调取背景与聊天原文（只读）：sections 按背景目录索引里的节标题取整节（可一次多节）；episodes 按概要索引里的片段号取概要加覆盖轮次原文（月卡/年卡展开到子卡，原文超预算截断并给 nextFromTurnId 续取，fromTurnId 指定续取起点）；keywords 先搜概要卡片（标题、概要、检索词），再搜整份背景与全部聊天原文，命中原文附所属片段号。常驻核心与概要索引里没有把握的旧决定、人物、项目、硬事实或具体数字日期，先自然接话再调这个核对、补一条；概要与原文有出入以原文为准。`,
     request: z.object({
       sections: z.array(z.string().trim().min(1).max(80)).max(6).optional(),
       keywords: z.array(z.string().trim().min(1).max(64)).max(6).optional(),
+      /** 兼容旧调用：keywords 现在总是连全部聊天原文一起搜，这个开关不再改变行为。 */
       searchChat: z.boolean().optional(),
+      /** 概要索引里的片段号，可一次多张。 */
+      episodes: z.array(z.number().int().min(1)).max(6).optional(),
+      /** 片段原文续取起点（上次返回的 nextFromTurnId）。 */
+      fromTurnId: z.number().int().min(1).optional(),
     }),
     response: z.object({
       sections: z.array(z.object({ title: z.string(), text: z.string(), truncated: z.boolean() })),
       excerpts: z.array(z.object({ section: z.string(), keyword: z.string(), text: z.string() })),
-      chatMatches: z.array(z.object({ at: z.string(), userText: z.string(), replyText: z.string() })),
+      episodes: z.array(
+        z.object({
+          id: z.number(),
+          level: z.number(),
+          status: z.string(),
+          /** stale 卡（源头变过、待重建）标题与概要不外露，为 null，只给剩余原文。 */
+          title: z.string().nullable(),
+          summary: z.string().nullable(),
+          keywords: z.array(z.string()),
+          openThreads: z.array(z.string()),
+          fromTurnId: z.number(),
+          toTurnId: z.number(),
+          startedAt: z.string(),
+          endedAt: z.string(),
+          /** 月卡/年卡的子卡（stale 子卡只给 id 与状态）；天卡为空。 */
+          children: z.array(
+            z.object({
+              id: z.number(),
+              status: z.string(),
+              title: z.string().nullable(),
+              gist: z.string().nullable(),
+              startedAt: z.string(),
+              endedAt: z.string(),
+            }),
+          ),
+          turns: z.array(
+            z.object({ id: z.number(), at: z.string(), userText: z.string(), replyText: z.string() }),
+          ),
+          truncated: z.boolean(),
+          nextFromTurnId: z.number().nullable(),
+        }),
+      ),
+      /** keywords 命中的概要卡片，她再决定是否按片段号取原文。 */
+      episodeMatches: z.array(
+        z.object({
+          id: z.number(),
+          level: z.number(),
+          title: z.string(),
+          gist: z.string(),
+          keyword: z.string(),
+          startedAt: z.string(),
+          endedAt: z.string(),
+        }),
+      ),
+      chatMatches: z.array(
+        z.object({
+          turnId: z.number(),
+          at: z.string(),
+          userText: z.string(),
+          replyText: z.string(),
+          /** 命中轮次所属的天卡片段号；未提炼或卡片待重建时为 null。 */
+          episodeId: z.number().nullable(),
+        }),
+      ),
       availableSections: z.array(z.string()),
       notFound: z.array(z.string()),
     }),
@@ -1483,9 +1871,153 @@ export const Actions = {
         sections.push({ title: hit.title, text, truncated: text.length < hit.body.length });
         if (budget <= 0) break;
       }
+      // 片段调取：概要加覆盖轮次原文，与背景节共用同一预算；
+      // 月卡/年卡展开到子卡（子卡再取原文），不直接倾倒整月原文。
+      // stale 卡标题与概要不外露（源头删过轮次），只给剩余原文。
+      const cards = await loadEpisodes(ctx);
+      const cardById = new Map(cards.map((c) => [c.id, c]));
+      const episodes: {
+        id: number;
+        level: number;
+        status: string;
+        title: string | null;
+        summary: string | null;
+        keywords: string[];
+        openThreads: string[];
+        fromTurnId: number;
+        toTurnId: number;
+        startedAt: string;
+        endedAt: string;
+        children: {
+          id: number;
+          status: string;
+          title: string | null;
+          gist: string | null;
+          startedAt: string;
+          endedAt: string;
+        }[];
+        turns: { id: number; at: string; userText: string; replyText: string }[];
+        truncated: boolean;
+        nextFromTurnId: number | null;
+      }[] = [];
+      const db = ctx.db<typeof schema>();
+      for (const episodeId of args.episodes ?? []) {
+        const card = cardById.get(episodeId);
+        if (!card) {
+          notFound.push(`片段 ${episodeId}`);
+          continue;
+        }
+        if (episodes.some((e) => e.id === card.id)) continue;
+        const ready = card.status === "ready";
+        const children =
+          card.level > 0
+            ? cards
+                .filter((c) => c.parentId === card.id)
+                .sort((a, b) => a.startedAt.getTime() - b.startedAt.getTime() || a.id - b.id)
+                .map((child) => ({
+                  id: child.id,
+                  status: child.status,
+                  title: child.status === "ready" ? child.title : null,
+                  gist: child.status === "ready" ? gistOf(child.summary) : null,
+                  startedAt: child.startedAt.toISOString(),
+                  endedAt: child.endedAt.toISOString(),
+                }))
+            : [];
+        const turns: { id: number; at: string; userText: string; replyText: string }[] = [];
+        let truncated = false;
+        let nextFromTurnId: number | null = null;
+        if (card.level === 0) {
+          const rows = await db
+            .select()
+            .from(schema.turns)
+            .where(
+              and(
+                gte(schema.turns.id, Math.max(card.fromTurnId, args.fromTurnId ?? card.fromTurnId)),
+                lte(schema.turns.id, card.toTurnId),
+              ),
+            )
+            .orderBy(asc(schema.turns.id));
+          for (const row of rows) {
+            const replyText = (parseSegments(row.segments) ?? []).map((seg) => seg.text).join("");
+            const cost = row.userText.length + replyText.length + 32;
+            if (cost > budget && turns.length > 0) {
+              truncated = true;
+              nextFromTurnId = row.id;
+              break;
+            }
+            if (cost > budget) {
+              // 单轮就超预算：截断这一轮并标明续取点，不整段丢弃。
+              const userText = row.userText.slice(0, Math.max(0, budget));
+              turns.push({
+                id: row.id,
+                at: row.createdAt.toISOString(),
+                userText,
+                replyText: replyText.slice(0, Math.max(0, budget - userText.length)),
+              });
+              budget = 0;
+              truncated = true;
+              nextFromTurnId = row.id;
+              break;
+            }
+            budget -= cost;
+            turns.push({
+              id: row.id,
+              at: row.createdAt.toISOString(),
+              userText: row.userText,
+              replyText,
+            });
+          }
+        }
+        episodes.push({
+          id: card.id,
+          level: card.level,
+          status: card.status,
+          title: ready ? card.title : null,
+          summary: ready ? card.summary : null,
+          keywords: ready ? parseStringArray(card.keywords) : [],
+          openThreads: ready ? parseStringArray(card.openThreads) : [],
+          fromTurnId: card.fromTurnId,
+          toTurnId: card.toTurnId,
+          startedAt: card.startedAt.toISOString(),
+          endedAt: card.endedAt.toISOString(),
+          children,
+          turns,
+          truncated,
+          nextFromTurnId,
+        });
+      }
+      // keywords 先查概要卡片：命中返回片段号，她再决定是否取原文。
+      const episodeMatches: {
+        id: number;
+        level: number;
+        title: string;
+        gist: string;
+        keyword: string;
+        startedAt: string;
+        endedAt: string;
+      }[] = [];
+      for (const keyword of args.keywords ?? []) {
+        const needle = keyword.toLowerCase();
+        for (const card of cards) {
+          if (episodeMatches.length >= 12) break;
+          if (card.status !== "ready") continue;
+          const haystack =
+            `${card.title}\n${card.summary}\n${parseStringArray(card.keywords).join("\n")}\n${parseStringArray(card.openThreads).join("\n")}`.toLowerCase();
+          if (haystack.includes(needle)) {
+            episodeMatches.push({
+              id: card.id,
+              level: card.level,
+              title: card.title,
+              gist: gistOf(card.summary),
+              keyword,
+              startedAt: card.startedAt.toISOString(),
+              endedAt: card.endedAt.toISOString(),
+            });
+          }
+        }
+      }
       const excerpts: { section: string; keyword: string; text: string }[] = [];
       for (const keyword of args.keywords ?? []) {
-        let found = false;
         for (const { title, body } of bodies) {
           if (excerpts.length >= 12) break;
           let from = 0;
@@ -1493,7 +2025,6 @@ export const Actions = {
           while (perSection < 2 && excerpts.length < 12) {
             const at = body.toLowerCase().indexOf(keyword.toLowerCase(), from);
             if (at < 0) break;
-            found = true;
             const start = Math.max(0, at - 280);
             const end = Math.min(body.length, at + keyword.length + 280);
             excerpts.push({
@@ -1505,35 +2036,276 @@ export const Actions = {
             from = end;
           }
         }
-        if (!found && !args.searchChat) notFound.push(keyword);
       }
-      const chatMatches: { at: string; userText: string; replyText: string }[] = [];
-      if (args.searchChat && args.keywords?.length) {
-        const db = ctx.db<typeof schema>();
+      // 再查全部聊天原文（不再限最近 600 轮）：SQL LIKE 先筛候选，
+      // 再按提取出的原文精确过滤（segments JSON 里的字段名不算命中），
+      // 命中附所属片段号。返回上限与摘录长度沿用现值。
+      const chatMatches: {
+        turnId: number;
+        at: string;
+        userText: string;
+        replyText: string;
+        episodeId: number | null;
+      }[] = [];
+      if (args.keywords?.length) {
+        const escapeLike = (value: string) => value.replace(/[%_\\]/g, "\\$&");
+        const conditions = args.keywords.flatMap((keyword) => {
+          const pattern = `%${escapeLike(keyword)}%`;
+          return [
+            sql`${schema.turns.userText} LIKE ${pattern} ESCAPE '\\'`,
+            sql`${schema.turns.segments} LIKE ${pattern} ESCAPE '\\'`,
+          ];
+        });
         const rows = await db
           .select()
           .from(schema.turns)
+          .where(or(...conditions))
           .orderBy(desc(schema.turns.createdAt), desc(schema.turns.id))
-          .limit(600);
+          .limit(200);
         for (const row of rows) {
           if (chatMatches.length >= 10) break;
           const replyText = (parseSegments(row.segments) ?? []).map((seg) => seg.text).join("");
           const haystack = `${row.userText}\n${replyText}`.toLowerCase();
           if (args.keywords.some((k) => haystack.includes(k.toLowerCase()))) {
             chatMatches.push({
+              turnId: row.id,
               at: row.createdAt.toISOString(),
               userText: row.userText.slice(0, 300),
               replyText: replyText.slice(0, 600),
+              episodeId: coveringEpisode(cards, row.id)?.id ?? null,
             });
           }
         }
         for (const keyword of args.keywords) {
-          const inBackground = excerpts.some((e) => e.keyword === keyword);
-          const inChat = chatMatches.some((m) => `${m.userText}${m.replyText}`.toLowerCase().includes(keyword.toLowerCase()));
-          if (!inBackground && !inChat) notFound.push(keyword);
+          const found =
+            episodeMatches.some((m) => m.keyword === keyword) ||
+            excerpts.some((e) => e.keyword === keyword) ||
+            chatMatches.some((m) =>
+              `${m.userText}${m.replyText}`.toLowerCase().includes(keyword.toLowerCase()),
+            );
+          if (!found) notFound.push(keyword);
         }
       }
-      return { sections, excerpts, chatMatches, availableSections, notFound };
+      return { sections, excerpts, episodes, episodeMatches, chatMatches, availableSections, notFound };
+    },
+  }),
+
+  saveChatEpisodes: defineAction({
+    description: `聊天历史提炼任务用这个动作送回概要卡片（后台整理记忆，不是回复）：cards 是按天提炼的天卡（fromTurnId/toTurnId 照提炼提示给的段范围原样填，title 一行、summary 第一句是一句提要、keywords 检索词、openThreads 悬着的事），rollups 是天卡按月/月卡按年滚动合并的父卡（level 1 月卡或 2 年卡，childIds 照提示给的子卡号）。服务端按轮次范围与原文指纹幂等落卡、推进水位线；范围与现有卡片冲突的单张跳过并计入 skipped。`,
+    request: z.object({
+      cards: z
+        .array(
+          z.object({
+            fromTurnId: z.number().int().min(1),
+            toTurnId: z.number().int().min(1),
+            title: z.string().trim().min(1).max(120),
+            summary: z.string().trim().min(1).max(4000),
+            keywords: z.array(z.string().trim().min(1).max(64)).max(24).default([]),
+            openThreads: z.array(z.string().trim().min(1).max(200)).max(24).default([]),
+          }),
+        )
+        .max(64)
+        .default([]),
+      rollups: z
+        .array(
+          z.object({
+            level: z.number().int().min(1).max(2),
+            childIds: z.array(z.number().int().min(1)).min(1).max(64),
+            title: z.string().trim().min(1).max(120),
+            summary: z.string().trim().min(1).max(4000),
+            keywords: z.array(z.string().trim().min(1).max(64)).max(24).default([]),
+            openThreads: z.array(z.string().trim().min(1).max(200)).max(24).default([]),
+          }),
+        )
+        .max(12)
+        .default([]),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      savedCards: z.number(),
+      savedRollups: z.number(),
+      skipped: z.number(),
+      /** 落卡后推进到的水位线轮次 id。 */
+      watermark: z.number(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const now = new Date();
+      let savedCards = 0;
+      let savedRollups = 0;
+      let skipped = 0;
+      // 这次落卡/重建过的卡片 id：它们的父卡若没在这次一并重建，
+      // 概要是按旧子卡写的，置 stale 等下一趟（删轮时祖先已先
+      // stale，这里兜住其他重建路径）。
+      const savedIds = new Set<number>();
+      // 被新段取代删掉的 stale 卡的父卡：概要按旧子卡写的，同样置 stale。
+      const orphanedParentIds = new Set<number>();
+
+      for (const card of args.cards) {
+        if (card.fromTurnId > card.toTurnId) {
+          skipped++;
+          continue;
+        }
+        const turns = await db
+          .select()
+          .from(schema.turns)
+          .where(and(gte(schema.turns.id, card.fromTurnId), lte(schema.turns.id, card.toTurnId)))
+          .orderBy(asc(schema.turns.id));
+        if (!turns.length) {
+          skipped++;
+          continue;
+        }
+        const cards = await loadEpisodes(ctx);
+        const overlapping = cards.filter(
+          (c) => c.level === 0 && c.fromTurnId <= card.toTurnId && card.fromTurnId <= c.toTurnId,
+        );
+        const exact = overlapping.find((c) => c.fromTurnId === card.fromTurnId && c.toTurnId === card.toTurnId);
+        const others = overlapping.filter((c) => c.id !== exact?.id);
+        // 与现有 ready 卡部分重叠：落下去会让被盖住的那截轮次
+        // 没卡覆盖，整张跳过保覆盖；stale 的重叠卡是被新段取代，
+        // 删掉（其父卡随后按 savedIds 规则 stale 或下一趟重建）。
+        if (others.some((c) => c.status === "ready")) {
+          skipped++;
+          continue;
+        }
+        for (const stale of others) {
+          await db.delete(schema.chatEpisodes).where(eq(schema.chatEpisodes.id, stale.id));
+          if (stale.parentId !== null) orphanedParentIds.add(stale.parentId);
+        }
+        const values = {
+          fromTurnId: card.fromTurnId,
+          toTurnId: card.toTurnId,
+          startedAt: (turns[0] as TurnRow).createdAt,
+          endedAt: (turns[turns.length - 1] as TurnRow).createdAt,
+          title: card.title,
+          summary: card.summary,
+          keywords: JSON.stringify(card.keywords),
+          openThreads: JSON.stringify(card.openThreads),
+          status: "ready" as const,
+          sourceHash: await sourceHashForTurns(turns),
+          level: 0,
+          updatedAt: now,
+        };
+        if (exact) {
+          await db.update(schema.chatEpisodes).set(values).where(eq(schema.chatEpisodes.id, exact.id));
+          savedIds.add(exact.id);
+        } else {
+          const [inserted] = await db
+            .insert(schema.chatEpisodes)
+            .values({ ...values, parentId: null, createdAt: now })
+            .returning();
+          if (inserted) savedIds.add(inserted.id);
+        }
+        savedCards++;
+      }
+
+      for (const rollup of args.rollups) {
+        const cards = await loadEpisodes(ctx);
+        const byId = new Map(cards.map((c) => [c.id, c]));
+        const children = rollup.childIds
+          .map((id) => byId.get(id))
+          .filter((c): c is EpisodeRow => !!c);
+        if (
+          children.length !== rollup.childIds.length ||
+          children.some((c) => c.level !== rollup.level - 1 || c.status !== "ready")
+        ) {
+          skipped++;
+          continue;
+        }
+        children.sort((a, b) => a.startedAt.getTime() - b.startedAt.getTime() || a.id - b.id);
+        const oldParentIds = [
+          ...new Set(children.map((c) => c.parentId).filter((id): id is number => id !== null)),
+        ];
+        const existing = oldParentIds
+          .map((id) => byId.get(id))
+          .find((p): p is EpisodeRow => !!p && p.level === rollup.level);
+        const values = {
+          fromTurnId: Math.min(...children.map((c) => c.fromTurnId)),
+          toTurnId: Math.max(...children.map((c) => c.toTurnId)),
+          startedAt: (children[0] as EpisodeRow).startedAt,
+          endedAt: children.reduce(
+            (latest, c) => (c.endedAt.getTime() > latest.getTime() ? c.endedAt : latest),
+            (children[0] as EpisodeRow).endedAt,
+          ),
+          title: rollup.title,
+          summary: rollup.summary,
+          keywords: JSON.stringify(rollup.keywords),
+          openThreads: JSON.stringify(rollup.openThreads),
+          status: "ready" as const,
+          sourceHash: await sourceHashForChildren(children),
+          level: rollup.level,
+          updatedAt: now,
+        };
+        let parentId: number;
+        if (existing) {
+          // 父卡原地更新保住 id：索引里引用它的片段号不变，
+          // 年卡指向它的 parent_id 也不断。
+          await db.update(schema.chatEpisodes).set(values).where(eq(schema.chatEpisodes.id, existing.id));
+          parentId = existing.id;
+        } else {
+          const [inserted] = await db
+            .insert(schema.chatEpisodes)
+            .values({ ...values, parentId: null, createdAt: now })
+            .returning();
+          if (!inserted) {
+            skipped++;
+            continue;
+          }
+          parentId = inserted.id;
+        }
+        await db
+          .update(schema.chatEpisodes)
+          .set({ parentId, updatedAt: now })
+          .where(
+            inArray(
+              schema.chatEpisodes.id,
+              children.map((c) => c.id),
+            ),
+          );
+        savedIds.add(parentId);
+        savedRollups++;
+        // 被取代的旧父卡：子卡都改指新父卡后没子卡了就删掉。
+        for (const oldId of oldParentIds) {
+          if (oldId === parentId) continue;
+          const remaining = await db
+            .select({ id: schema.chatEpisodes.id })
+            .from(schema.chatEpisodes)
+            .where(eq(schema.chatEpisodes.parentId, oldId))
+            .limit(1);
+          if (!remaining.length) {
+            await db.delete(schema.chatEpisodes).where(eq(schema.chatEpisodes.id, oldId));
+          }
+        }
+      }
+
+      // 重建过的卡片，其父卡没在这次一并重建就置 stale：
+      // 父卡概要是按旧子卡写的，不能继续留在索引里。
+      if (savedIds.size || orphanedParentIds.size) {
+        const cards = await loadEpisodes(ctx);
+        const byId = new Map(cards.map((c) => [c.id, c]));
+        const staleParentIds = new Set<number>();
+        for (const parentId of orphanedParentIds) {
+          if (savedIds.has(parentId)) continue;
+          const parent = byId.get(parentId);
+          if (parent && parent.status === "ready") staleParentIds.add(parentId);
+        }
+        for (const id of savedIds) {
+          const parentId = byId.get(id)?.parentId;
+          if (parentId === null || parentId === undefined || savedIds.has(parentId)) continue;
+          const parent = byId.get(parentId);
+          if (parent && parent.status === "ready") staleParentIds.add(parentId);
+        }
+        if (staleParentIds.size) {
+          await db
+            .update(schema.chatEpisodes)
+            .set({ status: "stale", updatedAt: now })
+            .where(inArray(schema.chatEpisodes.id, [...staleParentIds]));
+        }
+      }
+
+      await deleteEpisodeSetting(ctx, EPISODE_JOB_RUNNING_KEY);
+      const watermark = await recomputeWatermark(ctx);
+      return { ok: true, savedCards, savedRollups, skipped, watermark };
     },
   }),
 
@@ -1941,19 +2713,97 @@ export const Actions = {
     },
   }),
 
+  getDesireState: defineAction({
+    description:
+      "返回她此刻的欲望张力状态（设置面板查看用）：懒衰减后的四属性当前值、阶段、余韵是否正高、她自己写下的感受与写下时间、冷却期到何时。只读，不落账。",
+    request: z.object({}),
+    response: desireStateSchema,
+    async handler(ctx) {
+      const ledger = await loadDesireLedger(ctx);
+      return desireStateView(ledger.state);
+    },
+  }),
+
+  adjustDesireState: defineAction({
+    description:
+      "手动调整她的欲望张力状态（设置面板编辑保存时调用）：渴望/自我调节/余韵定到目标值（0〜100），忍耐极限只接受重掷出的 85〜100。保存才生效并落一笔账本条目（记调到多少的绝对值与调整后快照），数值没变不落条目；调整不受单轮与每日上限钳制、不占每日额度、不解除冷却、不覆盖她写下的感受，条目不进提示词原文、概要与搜索。「聊过的话」里有对应标记，删标记即重放回退。",
+    request: z.object({
+      desire: z.number().int().min(0).max(100).optional(),
+      restraint: z.number().int().min(0).max(100).optional(),
+      threshold: z.number().int().min(85).max(100).optional(),
+      afterglow: z.number().int().min(0).max(100).optional(),
+    }),
+    response: z.object({
+      changed: z.boolean(),
+      adjustment: adjustmentMarkerSchema.nullable(),
+      state: desireStateSchema,
+    }),
+    async handler(ctx, args) {
+      const ledger = await loadDesireLedger(ctx);
+      const now = Date.now();
+      const result = applyDesireAdjustment(ledger.state, args, now);
+      if (!result.changed) {
+        return { changed: false, adjustment: null, state: desireStateView(ledger.state, now) };
+      }
+      const db = ctx.db<typeof schema>();
+      const [row] = await db
+        .insert(schema.desireAdjustments)
+        .values({
+          createdAt: new Date(now),
+          changes: JSON.stringify(result.changes),
+          snapshot: JSON.stringify(result.snapshot),
+        })
+        .returning();
+      if (!row) throw new Error("这次调整没能保存下来");
+      const state: DesireState = { ...result.state, lastSettledKey: `adjustment:${row.id}` };
+      await saveDesireState(ctx, state);
+      return {
+        changed: true,
+        adjustment: toAdjustmentMarker({
+          id: row.id,
+          adjustedAt: now,
+          changes: result.changes,
+          snapshot: result.snapshot,
+        }),
+        state: desireStateView(state, now),
+      };
+    },
+  }),
+
+  deleteDesireAdjustment: defineAction({
+    description:
+      "删掉一笔手动调整条目（「聊过的话」里的调整标记）：条目删除后账本按剩余结算流水与调整条目同一时间线重放，四属性与冷却回退到没有这次调整的样子，她写下的感受按剩余流水回退。",
+    request: z.object({ id: z.number().int().min(1) }),
+    response: z.object({ ok: z.boolean(), state: desireStateSchema }),
+    async handler(ctx, args) {
+      const ledger = await loadDesireLedger(ctx);
+      if (!ledger.adjustments.some((adjustment) => adjustment.id === args.id)) {
+        return { ok: false, state: desireStateView(ledger.state) };
+      }
+      const db = ctx.db<typeof schema>();
+      await db.delete(schema.desireAdjustments).where(eq(schema.desireAdjustments.id, args.id));
+      await replayDesireLedger(ctx, ledger.opening);
+      const state = (await loadDesireState(ctx)) ?? ledger.state;
+      return { ok: true, state: desireStateView(state) };
+    },
+  }),
+
   deleteTurn: defineAction({
-    description: `删掉「聊过的话」里的一轮：普通轮次删用户那条文字和${character.name}对应的回应，开场轮删她的开场白连同开场记录；源自这一轮记住的事、逐字引用它的近况、她独有的语音缓存一并清理，之后提示历史和聊天搜索都不会再带出它。这一轮的欲望张力结算流水随之删除、剩余流水重放，账目与她写下的感受一并回退。`,
+    description: `删掉「聊过的话」里的一轮：普通轮次删用户那条文字和${character.name}对应的回应，开场轮删她的开场白连同开场记录；源自这一轮记住的事、逐字引用它的近况、她独有的语音缓存一并清理，之后提示历史和聊天搜索都不会再带出它。覆盖这一轮的概要卡片立即 stale 退出索引（月卡/年卡祖先一并），下一趟每日提炼按剩余轮次重建，范围空了删卡——删掉的话不借概要留在她的意识里。这一轮的欲望张力结算流水随之删除、剩余流水与手动调整条目同一时间线重放，账目与她写下的感受一并回退，调整定值不飘。`,
     request: z.object({ turnId: z.number().int() }),
     response: z.object({
       ok: z.boolean(),
       deletedMemories: z.number(),
       deletedShared: z.number(),
       deletedVoice: z.number(),
+      /** 因这一轮删除而 stale 或删掉的概要卡片数（含月卡/年卡祖先）。 */
+      staleEpisodes: z.number(),
     }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const [turn] = await db.select().from(schema.turns).where(eq(schema.turns.id, args.turnId)).limit(1);
-      if (!turn) return { ok: false, deletedMemories: 0, deletedShared: 0, deletedVoice: 0 };
+      if (!turn)
+        return { ok: false, deletedMemories: 0, deletedShared: 0, deletedVoice: 0, staleEpisodes: 0 };
       // 先装载事件账落好期初：删的是存量轮次（流水上线前的）
       // 时期初保留、账不变；删带流水的轮次，删完重放回退。
       const ledger = await loadDesireLedger(ctx);
@@ -1987,9 +2837,36 @@ export const Actions = {
       const voiceToDelete = voiceRows.filter(
         (row) => isKnownSpeech(deletedSpeech, row.text) && !isKnownSpeech(remainingSpeech, row.text),
       );
+      // 概要层失效：覆盖这一轮的天卡立即 stale 退出索引，月卡/
+      // 年卡祖先一并（它们的概要是按含这一轮的子卡写的）；范围
+      // 里没有剩余轮次的卡直接删。下一趟每日提炼按剩余轮次重建。
+      const episodeCards = await loadEpisodes(ctx);
+      const staleEpisodeIds = new Set<number>();
+      const deleteEpisodeIds: number[] = [];
+      for (const card of episodeCards.filter(
+        (c) => c.level === 0 && c.fromTurnId <= turn.id && turn.id <= c.toTurnId,
+      )) {
+        const remaining = otherTurns.filter(
+          (t) => t.id >= card.fromTurnId && t.id <= card.toTurnId,
+        ).length;
+        if (remaining === 0) deleteEpisodeIds.push(card.id);
+        else staleEpisodeIds.add(card.id);
+        for (const ancestor of ancestorsOf(episodeCards, card)) staleEpisodeIds.add(ancestor.id);
+      }
       const statements: BatchItem<"sqlite">[] = [
         db.delete(schema.turns).where(eq(schema.turns.id, turn.id)),
       ];
+      if (deleteEpisodeIds.length)
+        statements.push(
+          db.delete(schema.chatEpisodes).where(inArray(schema.chatEpisodes.id, deleteEpisodeIds)),
+        );
+      if (staleEpisodeIds.size)
+        statements.push(
+          db
+            .update(schema.chatEpisodes)
+            .set({ status: "stale", updatedAt: new Date() })
+            .where(inArray(schema.chatEpisodes.id, [...staleEpisodeIds])),
+        );
       if (turn.openingId !== null)
         statements.push(db.delete(schema.openings).where(eq(schema.openings.id, turn.openingId)));
       if (memoryIds.length) statements.push(db.delete(schema.memories).where(inArray(schema.memories.id, memoryIds)));
@@ -2031,6 +2908,7 @@ export const Actions = {
         deletedMemories: memoryIds.length,
         deletedShared: sharedIds.length,
         deletedVoice: voiceToDelete.length,
+        staleEpisodes: staleEpisodeIds.size + deleteEpisodeIds.length,
       };
     },
   }),
@@ -2039,8 +2917,9 @@ export const Actions = {
     description: fillTemplate(pack.clearHistoryDescription, { name: character.name }),
     // 范围三项各自可选：一个都不传是旧调用，只清聊天记录；
     // 传了任何一项就按勾选走，没传的项一律保留。欲望账不在
-    // 勾选项里——结算流水记在每轮上，清聊天记录时流水随记录
-    // 一起没、账回初始；只清记忆/近况时账原样保留。
+    // 勾选项里——结算流水记在每轮上、手动调整条目单独存，清
+    // 聊天记录时两者一并清、账回初始；只清记忆/近况时账原样
+    // 保留。
     request: z.object({
       history: z.boolean().optional(),
       memories: z.boolean().optional(),
@@ -2059,6 +2938,10 @@ export const Actions = {
         voice: z.number(),
         memories: z.number(),
         shared: z.number(),
+        /** 清聊天记录时一并清掉的概要卡片数；只清记忆/近况时为 0，概要层不动。 */
+        episodes: z.number(),
+        /** 清聊天记录时一并清掉的手动调整条目数；只清记忆/近况时为 0，账本不动。 */
+        adjustments: z.number(),
       }),
     }),
     async handler(ctx, args) {
@@ -2069,7 +2952,15 @@ export const Actions = {
         memories: args.memories === true,
         shared: args.shared === true,
       };
-      const deleted = { turns: 0, openings: 0, voice: 0, memories: 0, shared: 0 };
+      const deleted = {
+        turns: 0,
+        openings: 0,
+        voice: 0,
+        memories: 0,
+        shared: 0,
+        episodes: 0,
+        adjustments: 0,
+      };
       if (!scope.history && !scope.memories && !scope.shared) {
         return { ok: false, cleared: scope, deleted };
       }
@@ -2079,19 +2970,24 @@ export const Actions = {
       if (scope.history) {
         // 先数清要删的，再整批删：聊天记录连同对应语音缓存与
         // 语音耗时报告（报告里带轮次编号）一起走，不留引用。
-        const [turnRows, openingRows, cachedVoice] = await Promise.all([
-          db.select({ id: schema.turns.id }).from(schema.turns),
-          db.select({ id: schema.openings.id }).from(schema.openings),
-          db.select().from(schema.voiceCache),
-        ]);
+        const [turnRows, openingRows, cachedVoice, episodeRows, adjustmentRows] =
+          await Promise.all([
+            db.select({ id: schema.turns.id }).from(schema.turns),
+            db.select({ id: schema.openings.id }).from(schema.openings),
+            db.select().from(schema.voiceCache),
+            db.select({ id: schema.chatEpisodes.id }).from(schema.chatEpisodes),
+            db.select({ id: schema.desireAdjustments.id }).from(schema.desireAdjustments),
+          ]);
         deleted.turns = turnRows.length;
         deleted.openings = openingRows.length;
         deleted.voice = cachedVoice.length;
+        deleted.episodes = episodeRows.length;
+        deleted.adjustments = adjustmentRows.length;
         voiceRows = cachedVoice;
-        // 欲望账随聊天记录一起回初始：流水记在每轮上、随记录
-        // 删除，期初与缓存重置为初始账（32 / 忍耐极限重新随机
-        // 85〜100 / 70 / 0，感受与簿记清零）；时区是环境不是
-        // 账，沿用账里记着的那个。
+        // 欲望账随聊天记录一起回初始：流水随记录删除、手动调
+        // 整条目一并清，期初与缓存重置为初始账（32 / 忍耐极
+        // 限重新随机 85〜100 / 70 / 0，感受与簿记清零）；时区
+        // 是环境不是账，沿用账里记着的那个。
         const previous = await loadDesireState(ctx);
         const initial = initialDesireState(Date.now(), previous?.timezone ?? undefined);
         const initialJson = JSON.stringify(initial);
@@ -2100,6 +2996,20 @@ export const Actions = {
           db.delete(schema.turns),
           db.delete(schema.openings),
           db.delete(schema.voiceCache),
+          // 概要层随聊天记录一起清：卡片、水位线与提炼簿记
+          // 一并清掉，从零开始；只清记忆/近况时不进这里。
+          db.delete(schema.chatEpisodes),
+          db.delete(schema.desireAdjustments),
+          db
+            .delete(schema.settings)
+            .where(
+              inArray(schema.settings.key, [
+                EPISODE_WATERMARK_KEY,
+                EPISODE_LAST_JOB_DATE_KEY,
+                EPISODE_JOB_RUNNING_KEY,
+                EPISODE_TIMEZONE_KEY,
+              ]),
+            ),
           db.delete(schema.settings).where(eq(schema.settings.key, "voice_timings")),
           db
             .insert(schema.settings)

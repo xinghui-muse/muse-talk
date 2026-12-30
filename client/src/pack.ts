@@ -47,6 +47,50 @@ export type ClientCopy = {
   archiveIntro: string;
   /** 设置里档案入口的说明。 */
   settingsArchiveDesc: string;
+  /**
+   * 设置里欲望张力状态一节的全部文案（标题带代词、属性名与
+   * 含义、两条比较线、阶段名、编辑按钮、「聊过的话」里的
+   * 调整标记）：机制数值由服务端给，说法在角色包。
+   */
+  desireState: {
+    /** 一节标题，如「她此刻的状态」。 */
+    heading: string;
+    /** 折叠时的一句说明，安静不喧宾夺主。 */
+    desc: string;
+    /** 阶段一行的标签。 */
+    stageLabel: string;
+    /** 五个阶段名（平稳/升温/难耐/动摇/到极限）。 */
+    stages: { calm: string; warming: string; aching: string; wavering: string; limit: string };
+    /** 余韵正高时阶段旁的注明。 */
+    afterglowHighNote: string;
+    /** 她自写感受一行的标签。 */
+    feelingLabel: string;
+    /** 还没写过感受时的占位。 */
+    feelingEmpty: string;
+    /** 四属性：全名、标记里用的短名、一句含义说明。 */
+    attrs: Record<
+      "desire" | "restraint" | "threshold" | "afterglow",
+      { label: string; short: string; meaning: string }
+    >;
+    /** 两条比较线的说明（渴望过调节、渴望到极限）。 */
+    comparisonLines: string[];
+    /** 进入编辑的按钮。 */
+    editLabel: string;
+    /** 保存编辑的按钮。 */
+    saveLabel: string;
+    /** 取消编辑的按钮。 */
+    cancelLabel: string;
+    /** 忍耐极限重掷按钮（不给填数）。 */
+    rerollLabel: string;
+    /** 回到初始值按钮。 */
+    resetLabel: string;
+    /** 编辑区的一句说明（保存才生效、条目可删回退）。 */
+    editHint: string;
+    /** 「聊过的话」里调整标记的开头，如「手动调整」。 */
+    adjustmentLabel: string;
+    /** 删除调整标记的原地确认文案。 */
+    deleteAdjustmentConfirm: string;
+  };
   /** 设置里时段光一节的标题与说明。 */
   sceneLabel: string;
   sceneDesc: string;
@@ -84,8 +128,18 @@ export type ClientCharacterPack = {
   /** 主题色板 CSS（时段 token、底图取景、头像裁切），皮肤样式引用它。 */
   themeCss: string;
   /** 浏览器本地存储键（沿用旧键，换包时按角色区分）。outbox 是
-   *  连续对话里还没派出去的排队消息，刷新后接着排。 */
-  storageKeys: { scene: string; sound: string; voicePlayed: string; outbox: string };
+   *  连续对话里还没派出去的排队消息，刷新后接着排；logView 是
+   *  「聊过的话」面板的界面状态（开没开、翻到哪一页、滚动锚点），
+   *  刷新后回到原地；desireStateView 是设置里状态一节的展开
+   *  状态与编辑中草稿，刷新后还在。 */
+  storageKeys: {
+    scene: string;
+    sound: string;
+    voicePlayed: string;
+    outbox: string;
+    logView: string;
+    desireStateView: string;
+  };
   /** 主屏小组件的底色、字色、头像光圈与裁切位置。 */
   widget: { background: string; color: string; ring: string; cropPosition: string };
 };

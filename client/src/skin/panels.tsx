@@ -1,14 +1,45 @@
 // 三个次级面板：聊过的话、记忆、设置。手机上是底部抽屉，宽屏上
 // 是侧边卡片；角色档案是全屏页（见文件后半）。带角色名字/代词的
 // 文案与设定图取自角色包（client/src/pack.ts）。
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import {
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+  type RefObject,
+} from "react";
 import { api } from "../api";
 import { faceOf, pack } from "../pack";
-import { bubblesOf, talk, useTalk, type ClearScope, type TalkState, type Turn } from "../core/talk";
+import {
+  bubblesOf,
+  loadLogView,
+  saveLogView,
+  talk,
+  useTalk,
+  type ClearScope,
+  type DesireAdjustmentMarker,
+  type TalkState,
+  type Turn,
+} from "../core/talk";
 import { ICONS } from "./icons";
 import { SCENE_CHOICES, type SceneChoice } from "./scene";
 
-function Panel({ title, onClose, children }: { title: string; onClose: () => void; children: ReactNode }) {
+function Panel({
+  title,
+  onClose,
+  bodyRef,
+  onBodyScroll,
+  children,
+}: {
+  title: string;
+  onClose: () => void;
+  /** 面板滚动容器（「聊过的话」要锚定滚动位置时用）。 */
+  bodyRef?: RefObject<HTMLDivElement | null>;
+  onBodyScroll?: () => void;
+  children: ReactNode;
+}) {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") onClose();
@@ -26,7 +57,9 @@ function Panel({ title, onClose, children }: { title: string; onClose: () => voi
             {ICONS.close}
           </button>
         </header>
-        <div className="panel-body">{children}</div>
+        <div className="panel-body" ref={bodyRef} onScroll={onBodyScroll}>
+          {children}
+        </div>
       </section>
     </>
   );
@@ -101,31 +134,334 @@ function Reply({
   );
 }
 
-export function LogPanel({ state, onClose }: { state: TalkState; onClose: () => void }) {
-  const end = useRef<HTMLDivElement | null>(null);
-  const last = state.turns.at(-1);
+/** 四属性在标记与状态节里的固定顺序。 */
+const DESIRE_ATTRS = ["desire", "restraint", "threshold", "afterglow"] as const;
+type DesireAttr = (typeof DESIRE_ATTRS)[number];
+
+/**
+ * 手动调整标记：安静一行插在时间线里（「手动调整 · 渴望
+ * 32→70」），旁边删除、原地确认，删后账本重放回退。它不是
+ * 聊天轮次，不进她的提示词、概要与搜索。
+ */
+function AdjustmentMarker({
+  marker,
+  confirming,
+  deleting,
+  failed,
+  onAskDelete,
+  onConfirmDelete,
+  onCancelDelete,
+}: {
+  marker: DesireAdjustmentMarker;
+  confirming: boolean;
+  deleting: boolean;
+  failed: boolean;
+  onAskDelete: () => void;
+  onConfirmDelete: () => void;
+  onCancelDelete: () => void;
+}) {
+  const copy = pack.copy.desireState;
+  const parts = DESIRE_ATTRS.flatMap((attr) => {
+    const change = marker.changes[attr];
+    return change ? [`${copy.attrs[attr].short} ${change.from}→${change.to}`] : [];
+  });
+  if (confirming) {
+    return (
+      <div className="delete-confirm adjustment-marker" role="alertdialog" aria-label="确认删除这条手动调整">
+        <span>{failed ? "没删掉，再试一次？" : copy.deleteAdjustmentConfirm}</span>
+        <button className="button small danger" disabled={deleting} onClick={onConfirmDelete}>
+          {deleting ? "删除中…" : "确认删除"}
+        </button>
+        <button className="button small" disabled={deleting} onClick={onCancelDelete}>
+          取消
+        </button>
+      </div>
+    );
+  }
+  return (
+    <div className="adjustment-marker">
+      <span>
+        {copy.adjustmentLabel} · {parts.join(" · ")}
+        <small>{syncedLabel(marker.createdAt)}</small>
+      </span>
+      <button
+        className="button small delete-turn"
+        aria-label="删除这条手动调整"
+        onClick={onAskDelete}
+      >
+        删除
+      </button>
+    </div>
+  );
+}
+
+/**
+ * 「聊过的话」：最近 40 轮加往前翻出来的更早轮次，手动调整
+ * 标记按时刻插进同一时间线。顶部「看更早的」一页页往前翻，
+ * 翻页与删轮/删标记都不跳位；面板开没开、翻到哪页、停在哪
+ * 一轮随走随存（logView），刷新回来原地。新轮次到达只在人
+ * 本来贴在底部附近时跟到底，翻旧记录时不打扰。
+ *
+ * restored 表示这次打开是刷新恢复（上次离开时面板还开着）：
+ * 按存档补齐页数、回到锚点。手动打开时若已翻过页（比如重播
+ * 关掉面板再回来接着删），同样回锚点；没翻过页就照旧落到底部
+ * 看最新。
+ */
+export function LogPanel({
+  state,
+  restored,
+  onClose,
+}: {
+  state: TalkState;
+  restored: boolean;
+  onClose: () => void;
+}) {
+  const bodyRef = useRef<HTMLDivElement | null>(null);
+  const turns = useMemo(() => {
+    const byId = new Map<number, Turn>();
+    for (const turn of state.olderTurns) byId.set(turn.id, turn);
+    for (const turn of state.turns) byId.set(turn.id, turn);
+    return [...byId.values()].sort((a, b) => a.id - b.id);
+  }, [state.olderTurns, state.turns]);
+  const last = turns.at(-1);
   // 删除一轮：普通轮次删用户文字那行，开场轮删她回应旁的入口；
   // 先在原地确认，确认后对应的回应（开场连开场记录）、源自
-  // 这一轮的记忆与引用一并删掉（talk.deleteTurn）。
+  // 这一轮的记忆与引用一并删掉（talk.deleteTurn）。翻出来的
+  // 更早轮次完全同待遇。
   const [confirmingId, setConfirmingId] = useState<number | null>(null);
   const [deletingId, setDeletingId] = useState<number | null>(null);
   const [deleteFailedId, setDeleteFailedId] = useState<number | null>(null);
+  const [confirmingAdjustmentId, setConfirmingAdjustmentId] = useState<number | null>(null);
+  const [deletingAdjustmentId, setDeletingAdjustmentId] = useState<number | null>(null);
+  const [deleteAdjustmentFailedId, setDeleteAdjustmentFailedId] = useState<number | null>(null);
+  // 轮次与调整标记同一时间线：按时刻排，同一时刻轮次在前。
+  const timeline = useMemo(() => {
+    type Item =
+      | { kind: "turn"; at: number; turn: Turn }
+      | { kind: "adjustment"; at: number; marker: DesireAdjustmentMarker };
+    const items: Item[] = [
+      ...turns.map((turn): Item => ({ kind: "turn", at: Date.parse(turn.createdAt), turn })),
+      ...state.adjustments.map(
+        (marker): Item => ({ kind: "adjustment", at: Date.parse(marker.createdAt), marker }),
+      ),
+    ];
+    return items.sort(
+      (a, b) => a.at - b.at || (a.kind === b.kind ? 0 : a.kind === "turn" ? -1 : 1),
+    );
+  }, [turns, state.adjustments]);
+
+  const savedRef = useRef(loadLogView());
+  const restoreModeRef = useRef(restored || state.olderTurns.length > 0);
+  const initialScrollDoneRef = useRef(false);
+  const nearBottomRef = useRef(
+    restoreModeRef.current ? (savedRef.current?.nearBottom ?? false) : true,
+  );
+  const prevLastKeyRef = useRef<string | null>(null);
+  // 翻页前记下的视口锚点：新页拼到上方后按它把滚动补回去，
+  // 原来看到的那轮还停在原处。
+  const pendingAnchorRef = useRef<{ id: number; offset: number } | null>(null);
+  const saveTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+
+  function articleEl(turnId: number): HTMLElement | null {
+    return bodyRef.current?.querySelector<HTMLElement>(`article[data-turn-id="${turnId}"]`) ?? null;
+  }
+
+  /** 视口顶部那一轮与它顶边的偏移，滚动锚点与位置存档共用。 */
+  function currentAnchor(): { id: number; offset: number } | null {
+    const body = bodyRef.current;
+    if (!body) return null;
+    const bodyTop = body.getBoundingClientRect().top;
+    for (const el of Array.from(body.querySelectorAll<HTMLElement>("article[data-turn-id]"))) {
+      const rect = el.getBoundingClientRect();
+      if (rect.bottom > bodyTop + 1) {
+        return { id: Number(el.dataset.turnId), offset: rect.top - bodyTop };
+      }
+    }
+    return null;
+  }
+
+  function saveView(open: boolean) {
+    const body = bodyRef.current;
+    const anchor = currentAnchor();
+    const nearBottom = body
+      ? body.scrollHeight - body.scrollTop - body.clientHeight < 120
+      : nearBottomRef.current;
+    saveLogView({
+      open,
+      oldestId: talk.get().olderTurns[0]?.id ?? savedRef.current?.oldestId ?? null,
+      anchorId: anchor?.id ?? savedRef.current?.anchorId ?? null,
+      anchorOffset: anchor?.offset ?? savedRef.current?.anchorOffset ?? 0,
+      nearBottom,
+      reachedEarliest:
+        talk.get().olderLoaded && !talk.get().hasOlderTurns
+          ? true
+          : (savedRef.current?.reachedEarliest ?? false),
+    });
+  }
+
+  function onBodyScroll() {
+    const body = bodyRef.current;
+    if (!body) return;
+    nearBottomRef.current = body.scrollHeight - body.scrollTop - body.clientHeight < 120;
+    // 位置随走随存，稍作合并免得滚动中连写。
+    clearTimeout(saveTimerRef.current);
+    saveTimerRef.current = setTimeout(() => saveView(true), 150);
+  }
+
+  // 打开时落位：恢复模式先补齐翻过的页再回锚点（锚点轮次已
+  // 不在就回底部），否则落到底部看最新。落位完成前新轮次的
+  // 自动滚动不介入。
   useEffect(() => {
-    end.current?.scrollIntoView({ block: "end" });
-  }, [last?.id, last?.repliedAt]);
+    if (!state.loaded || initialScrollDoneRef.current) return;
+    let cancelled = false;
+    void (async () => {
+      const saved = savedRef.current;
+      if (restoreModeRef.current && (saved?.oldestId != null || saved?.reachedEarliest)) {
+        await talk.restoreOlderTurns(saved.oldestId ?? 1, saved.reachedEarliest === true);
+      }
+      if (cancelled) return;
+      requestAnimationFrame(() => {
+        if (cancelled) return;
+        const body = bodyRef.current;
+        if (body) {
+          const anchorEl =
+            restoreModeRef.current && saved && !saved.nearBottom && saved.anchorId !== null
+              ? articleEl(saved.anchorId)
+              : null;
+          if (anchorEl && saved) {
+            const delta =
+              anchorEl.getBoundingClientRect().top -
+              body.getBoundingClientRect().top -
+              saved.anchorOffset;
+            body.scrollTop += delta;
+          } else {
+            body.scrollTop = body.scrollHeight;
+          }
+          nearBottomRef.current =
+            body.scrollHeight - body.scrollTop - body.clientHeight < 120;
+        }
+        initialScrollDoneRef.current = true;
+        saveView(true);
+      });
+    })();
+    return () => {
+      cancelled = true;
+    };
+    // 只在 loaded 到达时落一次位
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [state.loaded]);
+
+  // 新轮次到达（或最后一轮回复落地）：人本来贴在底部附近才
+  // 跟到底，正在翻旧记录就不打扰。
+  const lastKey = last ? `${last.id}:${last.repliedAt ?? ""}` : null;
+  useEffect(() => {
+    const prev = prevLastKeyRef.current;
+    prevLastKeyRef.current = lastKey;
+    if (prev === null || prev === lastKey || !initialScrollDoneRef.current) return;
+    if (!nearBottomRef.current) return;
+    const body = bodyRef.current;
+    if (body) requestAnimationFrame(() => (body.scrollTop = body.scrollHeight));
+  }, [lastKey]);
+
+  // 新页拼到上方后，按翻页前记下的锚点把滚动补回去，绘制前
+  // 完成，不闪跳。恢复补页不设 pendingAnchor，不走这里。
+  useLayoutEffect(() => {
+    const pending = pendingAnchorRef.current;
+    const body = bodyRef.current;
+    if (!pending || !body) return;
+    pendingAnchorRef.current = null;
+    const el = articleEl(pending.id);
+    if (!el) return;
+    const delta = el.getBoundingClientRect().top - body.getBoundingClientRect().top - pending.offset;
+    if (delta !== 0) body.scrollTop += delta;
+    // articleEl 读 ref，不进依赖；翻到的页可能只有调整标记，
+    // adjustments 变化同样要补锚点。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [state.olderTurns, state.adjustments]);
+
+  // 关面板（手动关、切别的面板、重播关掉）都记下位置与
+  // 「已关」，刷新后不自动弹开；页数与锚点留着，再打开接着看。
+  useEffect(() => {
+    return () => {
+      clearTimeout(saveTimerRef.current);
+      saveView(false);
+    };
+    // saveView 读 ref 与 store，不进依赖
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  async function loadOlder() {
+    pendingAnchorRef.current = currentAnchor();
+    const ok = await talk.loadOlderTurns();
+    if (!ok) pendingAnchorRef.current = null;
+    saveView(true);
+  }
+
   async function confirmDelete(turnId: number) {
     setDeletingId(turnId);
     setDeleteFailedId(null);
     const ok = await talk.deleteTurn(turnId);
     setDeletingId(null);
-    if (ok) setConfirmingId(null);
-    else setDeleteFailedId(turnId);
+    if (ok) {
+      setConfirmingId(null);
+      // 删掉的正是锚点轮次时存档随即更新到相邻轮次，不跳位
+      // 靠浏览器保持 scrollTop、下面的内容滑上来补位。
+      requestAnimationFrame(() => saveView(true));
+    } else setDeleteFailedId(turnId);
+  }
+
+  async function confirmDeleteAdjustment(id: number) {
+    setDeletingAdjustmentId(id);
+    setDeleteAdjustmentFailedId(null);
+    const ok = await talk.deleteDesireAdjustment(id);
+    setDeletingAdjustmentId(null);
+    if (ok) {
+      setConfirmingAdjustmentId(null);
+      requestAnimationFrame(() => saveView(true));
+    } else setDeleteAdjustmentFailedId(id);
   }
   return (
-    <Panel title={pack.copy.panelLabels.log} onClose={onClose}>
-      {state.loaded && state.turns.length === 0 && <p className="hint">{pack.copy.logEmpty}</p>}
-      {state.turns.map((turn) => (
-        <article key={turn.id}>
+    <Panel title={pack.copy.panelLabels.log} onClose={onClose} bodyRef={bodyRef} onBodyScroll={onBodyScroll}>
+      {state.loaded && turns.length === 0 && state.adjustments.length === 0 && (
+        <p className="hint">{pack.copy.logEmpty}</p>
+      )}
+      {(state.hasOlderTurns || state.olderLoading || state.olderFailed) && (
+        <div className="log-older">
+          <button
+            className="button small"
+            disabled={state.olderLoading}
+            aria-label={state.olderFailed ? "没翻出来，再试一次" : "看更早的"}
+            onClick={() => void loadOlder()}
+          >
+            {state.olderLoading
+              ? "正在翻更早的…"
+              : state.olderFailed
+                ? "没翻出来，再试一次"
+                : "看更早的"}
+          </button>
+        </div>
+      )}
+      {!state.hasOlderTurns && !state.olderLoading && state.olderLoaded && (
+        <p className="hint log-older-end">已经是最早的了</p>
+      )}
+      {timeline.map((item) =>
+        item.kind === "adjustment" ? (
+          <AdjustmentMarker
+            key={`adjustment-${item.marker.id}`}
+            marker={item.marker}
+            confirming={confirmingAdjustmentId === item.marker.id}
+            deleting={deletingAdjustmentId === item.marker.id}
+            failed={deleteAdjustmentFailedId === item.marker.id}
+            onAskDelete={() => {
+              setConfirmingAdjustmentId(item.marker.id);
+              setDeleteAdjustmentFailedId(null);
+            }}
+            onConfirmDelete={() => void confirmDeleteAdjustment(item.marker.id)}
+            onCancelDelete={() => setConfirmingAdjustmentId(null)}
+          />
+        ) : (
+          ((turn) => (
+        <article key={turn.id} data-turn-id={turn.id}>
           {turn.userText.trim() && (
             <div className="said-row">
               <p className="said">{turn.userText}</p>
@@ -187,8 +523,9 @@ export function LogPanel({ state, onClose }: { state: TalkState; onClose: () => 
             }
           />
         </article>
-      ))}
-      <div ref={end} />
+          ))(item.turn)
+        ),
+      )}
     </Panel>
   );
 }
@@ -629,7 +966,7 @@ function ClearHistory({ onCleared }: { onCleared: (scope: ClearScope) => void })
     {
       key: "history",
       label: "聊天记录",
-      desc: `你们说过的话、${characterName}的开场和对应语音缓存一起删；她的状态账随记录回到初始。`,
+      desc: `你们说过的话、${characterName}的开场和对应语音缓存一起删；她的状态账与手动调整标记随记录一起清、回到初始。`,
     },
     {
       key: "memories",
@@ -783,6 +1120,265 @@ function VoiceTiming({ refreshKey }: { refreshKey: number }) {
   );
 }
 
+type DesireValues = Record<DesireAttr, number>;
+type DesireCurrent = DesireValues & {
+  stage: "calm" | "warming" | "aching" | "wavering" | "limit";
+  afterglowHigh: boolean;
+  feeling: string;
+  feelingAt: string | null;
+  cooldownUntil: string | null;
+};
+
+/** 状态节的展开状态与编辑草稿存本地随走随存，刷新回来还在。 */
+function loadDesireView(): { open: boolean; editing: boolean; draft: DesireValues | null } {
+  try {
+    const raw = localStorage.getItem(pack.storageKeys.desireStateView);
+    if (!raw) return { open: false, editing: false, draft: null };
+    const parsed = JSON.parse(raw) as {
+      open?: unknown;
+      editing?: unknown;
+      draft?: Partial<Record<DesireAttr, unknown>> | null;
+    };
+    const draft =
+      parsed.draft &&
+      DESIRE_ATTRS.every((attr) => typeof parsed.draft?.[attr] === "number")
+        ? (Object.fromEntries(
+            DESIRE_ATTRS.map((attr) => [attr, parsed.draft?.[attr] as number]),
+          ) as DesireValues)
+        : null;
+    return { open: parsed.open === true, editing: parsed.editing === true && draft !== null, draft };
+  } catch {
+    return { open: false, editing: false, draft: null };
+  }
+}
+
+function saveDesireView(view: { open: boolean; editing: boolean; draft: DesireValues | null }) {
+  try {
+    localStorage.setItem(pack.storageKeys.desireStateView, JSON.stringify(view));
+  } catch {
+    // 存不了就只在本次页面内保持。
+  }
+}
+
+function rollThreshold(): number {
+  return 85 + Math.floor(Math.random() * 16);
+}
+
+/**
+ * 「她此刻的状态」：与角色档案同级的一节，默认折叠安静不喧
+ * 宾夺主。展开显示四属性当前值（数值与细条）、阶段、她自写
+ * 的感受与写下时间，每属性一句含义、两条比较线说明。编辑时
+ * 渴望/自我调节/余韵用滑杆定到目标值，忍耐极限只给重掷，
+ * 另有回到初始；保存才落账本条目，取消不落账，数值没变不
+ * 落条目。展开状态与编辑草稿随走随存。
+ */
+function DesireStateSection({ refreshKey }: { refreshKey: number }) {
+  const copy = pack.copy.desireState;
+  const [view, setView] = useState(loadDesireView);
+  const [current, setCurrent] = useState<DesireCurrent | null>(null);
+  const [failed, setFailed] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [note, setNote] = useState<string | null>(null);
+  const prevRefreshKeyRef = useRef(refreshKey);
+
+  useEffect(() => {
+    saveDesireView(view);
+  }, [view]);
+
+  // 展开时读当前值；聊天记录刚清空（refreshKey 变）时草稿作
+  // 废、重读初始账，不拿旧草稿定新账。
+  useEffect(() => {
+    if (prevRefreshKeyRef.current !== refreshKey) {
+      prevRefreshKeyRef.current = refreshKey;
+      setView((old) => ({ open: old.open, editing: false, draft: null }));
+      setNote(null);
+    }
+    if (!view.open) return;
+    let live = true;
+    api.getDesireState({}).then(
+      (state) => {
+        if (!live) return;
+        setCurrent(state);
+        setFailed(false);
+      },
+      () => {
+        if (live) setFailed(true);
+      },
+    );
+    return () => {
+      live = false;
+    };
+  }, [view.open, refreshKey]);
+
+  function startEdit() {
+    if (!current) return;
+    setNote(null);
+    setView({
+      open: true,
+      editing: true,
+      draft: {
+        desire: Math.round(current.desire),
+        restraint: Math.round(current.restraint),
+        threshold: Math.round(current.threshold),
+        afterglow: Math.round(current.afterglow),
+      },
+    });
+  }
+
+  async function save() {
+    if (!view.draft) return;
+    setBusy(true);
+    setNote(null);
+    try {
+      const result = await api.adjustDesireState(view.draft);
+      setCurrent(result.state);
+      if (result.adjustment) talk.noteAdjustment(result.adjustment);
+      setView({ open: true, editing: false, draft: null });
+      setNote(result.changed ? "已保存。标记在「聊过的话」里，删掉就能回退。" : "数值没变，没有落条目。");
+    } catch {
+      setNote("没能保存下来，再试一次。");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const draft = view.draft;
+  return (
+    <div className="setting">
+      <div className="setting-head">
+        <h3>{copy.heading}</h3>
+        <button
+          className="button small"
+          aria-expanded={view.open}
+          aria-label={`${copy.heading}${view.open ? "收起" : "展开"}`}
+          onClick={() => setView((old) => ({ ...old, open: !old.open }))}
+        >
+          {view.open ? "收起" : "展开"}
+        </button>
+      </div>
+      {!view.open ? (
+        <p>{copy.desc}</p>
+      ) : failed && !current ? (
+        <p>没能读出来。收起再展开试试。</p>
+      ) : !current ? (
+        <p>正在读她此刻的状态…</p>
+      ) : (
+        <div className="desire-state">
+          <p className="desire-stage">
+            {copy.stageLabel} · {copy.stages[current.stage]}
+            {current.afterglowHigh && <span>（{copy.afterglowHighNote}）</span>}
+          </p>
+          {DESIRE_ATTRS.map((attr) => {
+            const value = draft && view.editing ? draft[attr] : Math.round(current[attr]);
+            const slider = view.editing && draft && attr !== "threshold";
+            return (
+              <div key={attr} className="desire-attr">
+                <div className="desire-attr-head">
+                  <span>{copy.attrs[attr].label}</span>
+                  <strong>{value}</strong>
+                  {view.editing && draft && attr === "threshold" && (
+                    <button
+                      className="button small"
+                      disabled={busy}
+                      aria-label={`${copy.attrs.threshold.label}${copy.rerollLabel}`}
+                      onClick={() =>
+                        setView((old) =>
+                          old.draft
+                            ? { ...old, draft: { ...old.draft, threshold: rollThreshold() } }
+                            : old,
+                        )
+                      }
+                    >
+                      {copy.rerollLabel}
+                    </button>
+                  )}
+                </div>
+                {slider ? (
+                  <input
+                    type="range"
+                    min={0}
+                    max={100}
+                    step={1}
+                    value={value}
+                    aria-label={copy.attrs[attr].label}
+                    disabled={busy}
+                    onChange={(e) =>
+                      setView((old) =>
+                        old.draft
+                          ? { ...old, draft: { ...old.draft, [attr]: Number(e.target.value) } }
+                          : old,
+                      )
+                    }
+                  />
+                ) : (
+                  <div className="desire-bar" aria-hidden="true">
+                    <i style={{ width: `${Math.min(100, Math.max(0, value))}%` }} />
+                  </div>
+                )}
+                <p className="desire-meaning">{copy.attrs[attr].meaning}</p>
+              </div>
+            );
+          })}
+          <div className="desire-feeling">
+            <span>{copy.feelingLabel}</span>
+            <p>
+              {current.feeling.trim()
+                ? `${current.feeling}${current.feelingAt ? `（${syncedLabel(current.feelingAt)} 写下）` : ""}`
+                : copy.feelingEmpty}
+            </p>
+          </div>
+          <ul className="desire-lines">
+            {copy.comparisonLines.map((line) => (
+              <li key={line}>{line}</li>
+            ))}
+          </ul>
+          {note && (
+            <p className="hint" role="status">
+              {note}
+            </p>
+          )}
+          {view.editing && draft ? (
+            <>
+              <p className="desire-meaning">{copy.editHint}</p>
+              <div className="choices">
+                <button
+                  className="button"
+                  disabled={busy}
+                  onClick={() =>
+                    setView((old) => ({
+                      ...old,
+                      draft: { desire: 32, restraint: 70, threshold: rollThreshold(), afterglow: 0 },
+                    }))
+                  }
+                >
+                  {copy.resetLabel}
+                </button>
+                <button
+                  className="button"
+                  disabled={busy}
+                  onClick={() => {
+                    setNote(null);
+                    setView({ open: true, editing: false, draft: null });
+                  }}
+                >
+                  {copy.cancelLabel}
+                </button>
+                <button className="button primary" disabled={busy} onClick={() => void save()}>
+                  {busy ? "保存中…" : copy.saveLabel}
+                </button>
+              </div>
+            </>
+          ) : (
+            <button className="button" onClick={startEdit}>
+              {copy.editLabel}
+            </button>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function SettingsPanel({
   scene,
   onScene,
@@ -818,6 +1414,7 @@ export function SettingsPanel({
             查看和编辑档案
           </button>
         </div>
+        <DesireStateSection refreshKey={timingRefreshKey} />
         <div className="setting">
           <h3>{pack.copy.sceneLabel}</h3>
           <p>{pack.copy.sceneDesc}</p>

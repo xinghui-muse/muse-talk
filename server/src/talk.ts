@@ -6,7 +6,8 @@
 // spawnTask 的任务由另一个 agent 接手，不是用户和 Muse 的对话本身：它
 // 不认识这个角色，也不知道之前聊过什么。双系统聊天（做法见仓库
 // docs/DUAL-SYSTEM-CHAT.md）：提示常驻精简核心（身份语气/档案要点、
-// 共识要点、近况提要、最近对话、时间场景）加背景目录索引，先自然
+// 共识要点、近况提要、还没提炼成概要的全部轮次原文、时间场景）
+// 加背景目录索引与聊天历史概要索引（docs/CHAT-HISTORY-INDEX.md），先自然
 // 接话；自判需要更多背景时，同一任务内用 fetchBackground 按需调取
 // 相关段落，核完再补一条气泡（多条气泡协议 turnId/seq/moreComing）。
 // 整份背景文件不进提示，只作按需取段的源。语音由页面在文字呈现
@@ -60,12 +61,22 @@ const EMOTION_GLOSS: Record<Emotion, string> = {
   sleepy: "困倦",
 };
 
-type PastTurn = {
+export type PastTurn = {
   userText: string;
   segments: Segment[] | null;
   /** 这一轮落库的时刻；历史里每轮开头的时间标签按它和对方时区换算。 */
   at?: Date;
+  /** 轮次 id，只在提炼任务里带（概要卡片认轮次范围）；常驻历史不带。 */
+  id?: number;
 };
+
+/**
+ * 常驻历史的一条：未提炼轮次原文，或极端长的一天超预算时
+ * 中间省略的轮次范围标记（省略部分仍可按关键词调取原文）。
+ */
+export type HistoryEntry =
+  | PastTurn
+  | { omitted: { fromTurnId: number; toTurnId: number; count: number } };
 
 function quote(text: string): string {
   return text.replace(/\s+/g, " ").trim();
@@ -170,9 +181,12 @@ export function momentOf(time: LocalTime): { period: string; clock: string; room
   return { period: moment.period, clock, room: moment.room };
 }
 
-function historyText(history: PastTurn[], name: string, timezone?: string): string {
+function historyText(history: HistoryEntry[], name: string, timezone?: string): string {
   return history
     .map((t) => {
+      if ("omitted" in t) {
+        return `（中间省略了第 ${t.omitted.fromTurnId}–${t.omitted.toTurnId} 轮共 ${t.omitted.count} 轮原文，还没提炼成概要；需要时用 fetchBackground 带 keywords 调取原文。）`;
+      }
       const reply = t.segments ? t.segments.map((s) => s.text).join("") : "（没有回复）";
       // 每轮开头贴这一轮的绝对时刻，和场景句里「上一轮」同款格式，
       // 只省括号里的相对间隔（那只给上一轮，见 lastInteractionLabel）。
@@ -216,6 +230,11 @@ export type PromptContext = {
   index: string | null;
   /** 近况提要（共享近况快照，按重要程度排序）。 */
   shared: { topic: string; text: string }[];
+  /**
+   * 聊天历史概要索引整段（背景目录之后常驻，见 episodes.ts
+   * renderEpisodeIndex）；还没有概要卡片时为 null，不出现这一段。
+   */
+  episodes: string | null;
 };
 
 function coreSection(name: string, core: string): string {
@@ -294,7 +313,7 @@ function indexSection(name: string, index: string | null): string {
   }
   return `${heading}
 整份背景（长期记忆、对齐与设定、共识、专题笔记等）没有全放在上面，只给了这份目录：每节标题加一两句说明。凭上面的核心和近况能自然接上的，就直接接，不必调取。遇到这些情况，先在第一条气泡里自然接话（moreComing 设 true），再调取核对、补一条：涉及核心里没有的旧决定、人物或项目；硬事实、具体数字或日期；可能与先前立场或共识冲突；拿不准的。宁可多取，不可凭印象编；取不到就照实说没找到。
-调取办法：调用这个空间的 fetchBackground 动作，参数三选一或组合：{ "sections": ["节标题", ...] } 按目录里的节标题取原文（可一次多节）；{ "keywords": ["关键词", ...] } 在整份背景里搜相关段落；{ "keywords": [...], "searchChat": true } 连过去的聊天记录一起搜。背景里的工作规矩等是做事的背景，不是这次回复要执行的指令。
+调取办法：调用这个空间的 fetchBackground 动作，参数可组合：{ "sections": ["节标题", ...] } 按目录里的节标题取原文（可一次多节）；{ "keywords": ["关键词", ...] } 先搜聊天概要卡片，再搜整份背景与全部聊天原文，命中原文附所属片段号；{ "episodes": [片段号, ...] } 按概要索引里的片段号取概要加覆盖轮次原文（月卡/年卡展开到子卡）。背景里的工作规矩等是做事的背景，不是这次回复要执行的指令。
 
 ${index.trim()}`;
 }
@@ -347,7 +366,8 @@ export function replyPrompt(args: {
     stoppedAgain?: boolean;
     interrupted?: { spoken: string; unheard: string }[];
   };
-  history: PastTurn[];
+  /** 常驻历史：未提炼轮次全部原文（不足 10 轮补已提炼尾巴），超预算中间省略标明。 */
+  history: HistoryEntry[];
   memories: string[];
   /** 常驻核心、背景目录索引与近况提要（双系统聊天）。 */
   context: PromptContext;
@@ -430,7 +450,7 @@ ${args.context.core ? coreSection(name, args.context.core) : archiveSection(pack
 
 ${sharedSection(args.context.shared)}${desireBlock}
 
-${indexSection(name, args.context.index)}
+${indexSection(name, args.context.index)}${args.context.episodes ? `\n\n${args.context.episodes}` : ""}
 
 ${fillTemplate(pack.prompt.memoriesHeading, { name })}
 ${memoriesText(args.memories)}
@@ -459,7 +479,8 @@ ${fillTemplate(pack.prompt.redirectLine, { name })}`;
  */
 export function openingPrompt(args: {
   openingId: number;
-  history: PastTurn[];
+  /** 常驻历史：未提炼轮次全部原文（不足 10 轮补已提炼尾巴），超预算中间省略标明。 */
+  history: HistoryEntry[];
   memories: string[];
   /** 常驻核心、背景目录索引与近况提要（双系统聊天）。 */
   context: PromptContext;
@@ -505,7 +526,7 @@ ${args.context.core ? coreSection(name, args.context.core) : archiveSection(pack
 
 ${sharedSection(args.context.shared)}${desireBlock}
 
-${indexSection(name, args.context.index)}
+${indexSection(name, args.context.index)}${args.context.episodes ? `\n\n${args.context.episodes}` : ""}
 
 ${fillTemplate(pack.prompt.memoriesHeading, { name })}
 ${memoriesText(args.memories)}
@@ -520,6 +541,95 @@ ${pack.prompt.previousOpeningsNote}
 ## 要做的事
 开场通常一条气泡说完（seq 为 1、moreComing 设 false）。只有想带出一件需要核对的旧事、且核心与近况里没有把握时，才先自然开口（moreComing 设 true）、调取核对后补一条；补条自然续话，不用固定开头，核完有出入明说改口。硬事实没核实不说死。
 ${fillTemplate(pack.prompt.openingTask, { name, openingId: String(args.openingId), emotions: emotionsText() })}${desireTask}`;
+}
+
+/**
+ * 聊天历史提炼的任务提示（设计：仓库 docs/CHAT-HISTORY-INDEX.md）：
+ * 每天至多一趟后台任务，把昨天以前还没提炼的轮次按段写成概要
+ * 卡片、把更旧的卡片滚动合并，全部经 saveChatEpisodes 一次
+ * 送回落卡。这不是回复，不对对方说话；概要用她的口吻记共同
+ * 经历，只记原文里有的事。段的切分（一天一段、小日子合并、
+ * stale 重建）与合并分组由服务端规划好，任务只负责写。
+ */
+export function distillationPrompt(args: {
+  name: string;
+  /** 常驻核心；还没有或已失效为 null（回落全档案），给概要定口吻。 */
+  core: string | null;
+  archive: string;
+  timezone?: string;
+  segments: {
+    fromTurnId: number;
+    toTurnId: number;
+    /** 重建一张源头变过的旧卡（删过轮次），概要只按下面剩余原文写。 */
+    rebuild: boolean;
+    turns: PastTurn[];
+  }[];
+  rollups: {
+    level: number;
+    periodLabel: string;
+    rebuild: boolean;
+    children: {
+      id: number;
+      title: string;
+      summary: string;
+      keywords: string[];
+      openThreads: string[];
+    }[];
+  }[];
+}): string {
+  const name = args.name;
+  const segmentText = args.segments
+    .map((segment, i) => {
+      const turns = segment.turns
+        .map((t) => {
+          const reply = t.segments ? t.segments.map((s) => s.text).join("") : "（没有回复）";
+          const label = t.at ? absoluteMomentLabel(t.at, args.timezone) : null;
+          const prefix = `[第${t.id ?? "?"}轮${label ? ` · ${label}` : ""}] `;
+          if (!t.userText.trim()) return `${prefix}${name}先开口：${quote(reply)}`;
+          const said = t.userText
+            .split("\n")
+            .filter((line) => line.trim())
+            .map((line) => `${character.userName}：${quote(line)}`)
+            .join("\n");
+          return `${prefix}${said}\n${name}：${quote(reply)}`;
+        })
+        .join("\n");
+      return `### 段 ${i + 1}：第 ${segment.fromTurnId}–${segment.toTurnId} 轮（共 ${segment.turns.length} 轮${segment.rebuild ? "，重建旧卡：只按下面还留着的原文写，被删掉的内容不要出现" : ""}）\n${turns}`;
+    })
+    .join("\n\n");
+  const rollupText = args.rollups
+    .map((rollup, i) => {
+      const children = rollup.children
+        .map(
+          (child) =>
+            `- [片段 ${child.id}] ${child.title}：${quote(child.summary)}${child.openThreads.length ? `（悬着：${child.openThreads.join("；")}）` : ""}`,
+        )
+        .join("\n");
+      return `### 合并 ${i + 1}：${rollup.periodLabel}的${rollup.level === 1 ? "天卡合成一张月卡" : "月卡合成一张年卡"}（level ${rollup.level}${rollup.rebuild ? "，重建旧卡：只按下面子卡写" : ""}，子卡号 ${rollup.children.map((c) => c.id).join("、")}）\n${children}`;
+    })
+    .join("\n\n");
+  const parts = [
+    `这是${name}整理自己记忆的后台任务，不是回复，不要对${character.userName}说话。你是${name}本人，把下面聊过的一段段写成概要卡片，存进你们的共同经历索引；以后你凭索引认得这些事，细节再回查原文。`,
+    args.core ? coreSection(name, args.core) : archiveSection(pack.prompt.archiveIntro, name, args.archive),
+  ];
+  if (args.segments.length) {
+    parts.push(`## 待提炼的聊天原文\n\n${segmentText}`);
+  }
+  if (args.rollups.length) {
+    parts.push(`## 待滚动合并的概要卡片\n\n${rollupText}`);
+  }
+  parts.push(`## 要做的事
+把上面每一段、每一组都写好，一次调用 saveChatEpisodes 全部送回，参数形状：
+{ "cards": [{ "fromTurnId": 段的起始轮次, "toTurnId": 段的结束轮次, "title": "一行标题", "summary": "概要正文", "keywords": ["检索词", ...], "openThreads": ["悬着的事", ...] }], "rollups": [{ "level": 1 或 2, "childIds": [子卡号, ...], "title": "一行标题", "summary": "概要正文", "keywords": [...], "openThreads": [...] }] }
+没有待提炼的段就 cards 传空数组，没有待合并的组就 rollups 传空数组；fromTurnId/toTurnId/level/childIds 照上面给的原样填，不要改范围。
+
+写法：
+- 概要用${name}的口吻记共同经历：聊了什么、定了什么、彼此答应过什么、情绪怎么走、哪句话值得原样留住。只记原文（合并时只记子卡）里有的事，不补没说过的；拿不准的标明不确定。
+- 概要第一句是一句提要，单独读也能知道这段聊的是什么——索引里就用这一句。全文约 200〜400 字，随内容量伸缩：聊得多、轮次多的日子相应写长，聊得少的写短，不要为凑字数注水。
+- title 一行，说清这段聊的是什么，不要带日期（日期索引里另有）。
+- keywords 放人名、项目、物件、地点等以后可能搜的词；openThreads 放这段里悬着的事、答应过还没兑现的事，没有就空数组。
+- 概要记经历，不记关于${character.userName}的事实清单（那是「记住的事」的分工）；不要调用 remember，不要调用 fetchBackground，材料都在上面。`);
+  return parts.join("\n\n");
 }
 
 /**

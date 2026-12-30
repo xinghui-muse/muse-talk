@@ -89,15 +89,20 @@ export const sharedMemories = sqliteTable("shared_memories", {
  * 读出来拼成一份用，下一次同步落存时清掉。欲望张力系统状态也在
  * 这里（desire_state 一份 JSON，见 server/src/desire.ts）：它
  * 只是事件账最后一笔快照的缓存，流水本体记在每轮/开场记录的
- * desire_event 上；desire_opening_balance 是事件账的期初快照
+ * desire_event 上、手动调整条目记在 desire_adjustments 表；
+ * desire_opening_balance 是事件账的期初快照
  * （存量状态迁移时落下，删存量轮次不影响它，清空聊天记录时
  * 与缓存一并重置为初始账）。只存空间数据库，不进背景同步、
- * 共享记忆，界面不显示。双系统聊天：整份背景
+ * 共享记忆；设置面板可查看与编辑四属性。双系统聊天：整份背景
  * 只作按需取段的源（fetchBackground），开场和聊天提示常驻的是
  * 同步时预生成的精简核心（background_core：身份语气/档案要点与
  * 共识要点，background_core_archive_hash 记生成时的档案指纹，
  * 档案改过就失效回落全档案）加背景目录索引（background_index），
- * 近况提要取 shared_memories。
+ * 近况提要取 shared_memories。聊天历史概要的簿记也在 settings：
+ * episode_watermark_turn_id（已提炼到的轮次，水位线之后的轮次
+ * 常驻注入原文）、episode_last_job_date（上次提炼的对方本地
+ * 日期，每天至多一趟的日期门）、episode_job_running_at（正在
+ * 跑的提炼派发时刻）、episode_timezone（提炼与索引按它切日/月）。
  */
 export const settings = sqliteTable("settings", {
   key: text("key").primaryKey(),
@@ -110,6 +115,59 @@ export const settings = sqliteTable("settings", {
  * 回复、重播同一句时直接取缓存，不再合成；声音开关的偏好存
  * settings 的 sound_enabled，下次进入默认上次的选择。
  */
+/**
+ * 聊天历史概要卡片（设计：仓库 docs/CHAT-HISTORY-INDEX.md）：
+ * 昨天以前的聊天按天提炼成一张卡（轮次太少的日子合并相邻几天），
+ * 卡片一行索引常驻提示词，原文仍在 turns 里整份存档，概要只是
+ * 指向原文的指针（from/to_turn_id）。level 0 是天卡；更旧的天卡
+ * 按月滚动合并成 level 1 月卡、月卡再按年合并成 level 2 年卡，
+ * 子卡不删、parent_id 指回父卡，调取父卡能展开到子卡。status
+ * 为 stale 表示源头已变（删过轮次）、待下一趟每日提炼重建，
+ * 不进索引、概要不外露，删掉的话不借概要留在她的意识里。
+ * source_hash 是覆盖轮次原文的指纹，幂等与失效判断。水位线
+ * episode_watermark_turn_id、上次提炼日期 episode_last_job_date
+ * 等簿记存 settings。卡片只存空间数据库，不进背景同步与共享
+ * 近况，界面不显示。
+ */
+export const chatEpisodes = sqliteTable("chat_episodes", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  fromTurnId: integer("from_turn_id").notNull(),
+  toTurnId: integer("to_turn_id").notNull(),
+  startedAt: integer("started_at", { mode: "timestamp_ms" }).notNull(),
+  endedAt: integer("ended_at", { mode: "timestamp_ms" }).notNull(),
+  title: text("title").notNull(),
+  summary: text("summary").notNull(),
+  /** 检索词 JSON 数组（人名、项目、物件）。 */
+  keywords: text("keywords").notNull().default("[]"),
+  /** 悬着的事、答应过的事 JSON 数组，可空。 */
+  openThreads: text("open_threads").notNull().default("[]"),
+  status: text("status", { enum: ["ready", "stale"] }).notNull().default("ready"),
+  sourceHash: text("source_hash").notNull(),
+  level: integer("level").notNull().default(0),
+  parentId: integer("parent_id"),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
+});
+
+/**
+ * 欲望张力手动调整条目（设计：docs/DESIRE-TENSION.md 查看与
+ * 编辑一节）：主人在设置里把四属性定到目标值时落一笔，不是
+ * 聊天轮次——不进提示词常驻原文、概要提炼、关键词搜索与背
+ * 景同步，她只感受到状态变了。changes 是改了哪几项的
+ * { 属性: { from, to } } JSON（to 是调到多少的绝对值），
+ * snapshot 是调整后四属性与冷却期状态的 JSON。重放时与每
+ * 轮结算流水按时刻同一时间线合并：删它之前的轮次定值不
+ * 飘，删条目本身重放回退。清空聊天记录时一并清、账回初始；
+ * 只清记住的事/共享近况不动它。「聊过的话」按时间插安静标
+ * 记条目，旁边可删。
+ */
+export const desireAdjustments = sqliteTable("desire_adjustments", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+  changes: text("changes").notNull(),
+  snapshot: text("snapshot").notNull(),
+});
+
 export const voiceCache = sqliteTable("voice_cache", {
   textHash: text("text_hash").primaryKey(),
   text: text("text").notNull(),

@@ -258,11 +258,18 @@ export const CSS = pack.themeCss + `
 .panel-body { overflow-y: auto; overscroll-behavior: contain; padding: 4px; }
 .hint { padding: 8px 0; color: var(--muted); font-size: 14px; }
 .panel article { display: grid; gap: 10px; padding: 10px 0 14px; }
+/* 「聊过的话」顶部往前翻页的入口：安静的小按钮居中，不喧宾夺主。 */
+.log-older { display: flex; justify-content: center; padding: 2px 0 4px; }
+.log-older-end { padding: 6px 0 2px; text-align: center; font-size: 12px; }
 .said-row { display: flex; align-items: flex-start; justify-content: flex-end; gap: 8px; }
 .said-row .said { margin-left: 0; min-width: 0; }
 .delete-turn { flex: none; }
 .reply-actions { display: flex; gap: 8px; }
 .delete-confirm { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 13px; color: var(--muted); }
+/* 手动调整标记：安静一行，不抢聊天记录的版面。 */
+.adjustment-marker { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 2px; color: var(--muted); font-size: 12px; }
+.adjustment-marker small { margin-left: 8px; opacity: 0.75; }
+.adjustment-marker.delete-confirm { justify-content: flex-start; padding: 6px 2px; font-size: 13px; }
 .reply { display: flex; align-items: flex-start; gap: 10px; max-width: 94%; }
 .reply .face { position: relative; width: 36px; height: 36px; flex: none; overflow: hidden; border-radius: 50%; }
 .reply .face img { position: absolute; max-width: none; height: auto; }
@@ -291,6 +298,23 @@ export const CSS = pack.themeCss + `
 .clear-option small { color: var(--muted); font-size: 13px; line-height: 1.55; }
 .clear-scope .hint { padding: 10px 0 0; }
 .clear-scope .choices { margin-top: 10px; }
+/* 「她此刻的状态」：四属性数值加细条，编辑时换滑杆，版面安静。 */
+.desire-state { display: grid; gap: 10px; width: 100%; margin-top: 8px; justify-items: start; }
+.desire-stage { color: var(--text); font-size: 14px; font-weight: 700; }
+.desire-stage span { color: var(--muted); font-weight: 400; }
+.desire-attr { display: grid; gap: 4px; width: 100%; }
+.desire-attr-head { display: flex; align-items: center; gap: 10px; font-size: 14px; }
+.desire-attr-head strong { font-variant-numeric: tabular-nums; }
+.desire-attr-head .button { margin-left: auto; }
+.desire-bar { height: 4px; border-radius: 999px; background: var(--fill); overflow: hidden; }
+.desire-bar i { display: block; height: 100%; border-radius: 999px; background: var(--accent); transition: width 0.25s ease; }
+.desire-attr input[type="range"] { width: 100%; min-height: 32px; margin: 0; accent-color: var(--accent); }
+.desire-meaning { color: var(--muted); font-size: 12px; line-height: 1.55; }
+.desire-feeling { display: grid; gap: 2px; width: 100%; font-size: 14px; }
+.desire-feeling span { color: var(--muted); font-size: 12px; font-weight: 700; letter-spacing: 0.04em; }
+.desire-feeling p { color: var(--text); font-size: 14px; line-height: 1.6; overflow-wrap: anywhere; }
+.desire-lines { display: grid; gap: 2px; width: 100%; margin: 0; padding: 0; list-style: none; }
+.desire-lines li { display: block; padding: 0; border-bottom: 0; color: var(--muted); font-size: 12px; line-height: 1.55; }
 .segments { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; width: 100%; padding: 4px; border-radius: 14px; background: var(--fill); }
 .segments button { min-height: 38px; border-radius: 10px; font-size: 14px; transition: background 0.2s; }
 .segments button[aria-pressed="true"] { background: var(--accent); color: var(--on-accent); font-weight: 700; }

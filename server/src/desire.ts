@@ -13,8 +13,11 @@
 // 是最后一笔快照的缓存，提示词读缓存；期初快照存 settings
 // 键 desire_opening_balance（存量状态迁移时落下）。删某一轮
 // 就删它的流水、从期初起按剩余流水原始时刻重放，账目与感受
-// 一并回退。只在空间数据库里，不进背景同步、共享记忆、
-// 仓库，界面不显示。
+// 一并回退。主人可在设置里查看四属性并手动调整：调整是账本
+// 条目（desire_adjustments 表，记调到多少的绝对值与调整后
+// 快照），与结算流水同一时间线重放，删条目即回退；调整不进
+// 提示词原文、概要与搜索，她只感受到状态变了。只在空间数据
+// 库里，不进背景同步、共享记忆、仓库。
 //
 // 本文件是纯逻辑（初始状态、衰减、结算、事件与重放），读写
 // 数据库在 actions.ts，提示词状态段在 talk.ts。
@@ -122,6 +125,55 @@ export function snapshotOf(state: DesireState): DesireSnapshot {
   };
 }
 
+/** 四属性的键：手动调整、标记文案与阶段判定共用这一组。 */
+export type DesireAttr = "desire" | "restraint" | "threshold" | "afterglow";
+
+/**
+ * 一笔手动调整条目（desire_adjustments 表一行）：主人把某些
+ * 属性定到目标值，记的是调到多少的绝对值而不是变化量——删
+ * 它之前的轮次重放，调整仍把数值钉在定值。changes 只记改了
+ * 的项（from 是调整前衰减视图的读数、to 是定值，标记文案
+ * 用）；snapshot 是调整后四属性与冷却期状态，删它之前的
+ * 轮次时四属性与冷却都按快照钉住。feeling 不在条目里：
+ * 调整不覆盖她写下的感受。调整是主人定值，不受单轮 ±15 与
+ * 每日积累上限钳制，也不占每日额度；冷却期不因调整解除，
+ * 冷却期内后续结算照常不积累。
+ */
+export type DesireAdjustment = {
+  /** 表行 id，幂等键 "adjustment:<id>"。 */
+  id: number;
+  /** 调整时刻（epoch ms）；重放按它与结算流水合并排序。 */
+  adjustedAt: number;
+  changes: Partial<Record<DesireAttr, { from: number; to: number }>>;
+  snapshot: DesireSnapshot & { cooldownUntil: number | null };
+};
+
+/** 阶段键（文案在角色包）：按渴望程度与忍耐极限判，见 DESIRE-TENSION 阶段参考。 */
+export type DesireStage = "calm" | "warming" | "aching" | "wavering" | "limit";
+
+/**
+ * 当前阶段：渴望到忍耐极限是「到极限」，其下按渴望分档
+ * （85〜极限动摇、65〜84 难耐、40〜64 升温、0〜39 平稳）。
+ * afterglowHigh 是余韵高（≥50，彻底满足后置 80 随时间退，
+ * 还在上半区）的注明信号，阶段本身仍按渴望判。
+ */
+export function desireStageOf(snapshot: DesireSnapshot): {
+  stage: DesireStage;
+  afterglowHigh: boolean;
+} {
+  const stage: DesireStage =
+    snapshot.desire >= snapshot.threshold
+      ? "limit"
+      : snapshot.desire >= 85
+        ? "wavering"
+        : snapshot.desire >= 65
+          ? "aching"
+          : snapshot.desire >= 40
+            ? "warming"
+            : "calm";
+  return { stage, afterglowHigh: snapshot.afterglow >= 50 };
+}
+
 export function openingBalanceOf(state: DesireState): DesireOpeningBalance {
   return {
     kind: "opening_balance",
@@ -146,6 +198,11 @@ function clamp(value: number, min: number, max: number): number {
 
 function randomInt(min: number, max: number): number {
   return min + Math.floor(Math.random() * (max - min + 1));
+}
+
+/** 忍耐极限重掷：85〜100 随机（每周期随机，手动调整时也不给填数、只重掷）。 */
+export function randomThreshold(): number {
+  return randomInt(85, 100);
 }
 
 /** 第一次读状态时的初始账：渴望程度与自我调节强度取设计稿示例值，忍耐极限本周期随机。 */
@@ -309,6 +366,92 @@ export function settleDesire(
   };
 }
 
+/**
+ * 手动调整一次：先懒衰减到调整时刻，再把给了目标值的属性
+ * 钉到定值（渴望/调节/余韵钳 0〜100、忍耐极限钳 85〜100）。
+ * 没给的属性取衰减后的现值进快照。目标值与当前读数（衰减
+ * 视图四舍五入，界面显示的数）相同的项不算改动；一项都没
+ * 改时 changed 为 false、原状态原样返回，调用方不落条目。
+ * feeling、冷却期与每日额度簿记都不动——调整不覆盖她的感
+ * 受、不解除冷却、不占每日积累额度，也不受单轮 ±15 与每
+ * 日上限钳制。衰减锚点移到调整时刻，后续衰减从定值起算。
+ */
+export function applyDesireAdjustment(
+  state: DesireState,
+  targets: Partial<Record<DesireAttr, number>>,
+  now: number,
+): {
+  state: DesireState;
+  changed: boolean;
+  changes: DesireAdjustment["changes"];
+  snapshot: DesireAdjustment["snapshot"];
+} {
+  const decayed = decayedDesireState(state, now);
+  const ranges: Record<DesireAttr, [number, number]> = {
+    desire: [0, 100],
+    restraint: [0, 100],
+    threshold: [85, 100],
+    afterglow: [0, 100],
+  };
+  const changes: DesireAdjustment["changes"] = {};
+  const next: DesireState = { ...decayed };
+  for (const attr of ["desire", "restraint", "threshold", "afterglow"] as DesireAttr[]) {
+    const target = targets[attr];
+    if (target === undefined || !Number.isFinite(target)) continue;
+    const [min, max] = ranges[attr];
+    const to = clamp(Math.round(target), min, max);
+    const from = Math.round(decayed[attr]);
+    if (to === from) continue;
+    changes[attr] = { from, to };
+    next[attr] = to;
+  }
+  const snapshot = { ...snapshotOf(next), cooldownUntil: next.cooldownUntil };
+  if (!Object.keys(changes).length) return { state, changed: false, changes, snapshot };
+  next.lastSettledAt = now;
+  return { state: next, changed: true, changes, snapshot };
+}
+
+/** 从 desire_adjustments 行的 JSON 读回一笔调整条目；形状不对返回 null。 */
+export function parseDesireAdjustment(
+  id: number,
+  adjustedAt: number,
+  changesJson: string,
+  snapshotJson: string,
+): DesireAdjustment | null {
+  try {
+    const num = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value);
+    const rawChanges = JSON.parse(changesJson) as Record<string, unknown>;
+    const rawSnapshot = JSON.parse(snapshotJson) as Partial<DesireAdjustment["snapshot"]>;
+    if (
+      !num(rawSnapshot.desire) ||
+      !num(rawSnapshot.threshold) ||
+      !num(rawSnapshot.restraint) ||
+      !num(rawSnapshot.afterglow)
+    )
+      return null;
+    const changes: DesireAdjustment["changes"] = {};
+    for (const attr of ["desire", "restraint", "threshold", "afterglow"] as DesireAttr[]) {
+      const entry = rawChanges[attr] as { from?: unknown; to?: unknown } | undefined;
+      if (entry && num(entry.from) && num(entry.to)) changes[attr] = { from: entry.from, to: entry.to };
+    }
+    if (!Object.keys(changes).length) return null;
+    return {
+      id,
+      adjustedAt,
+      changes,
+      snapshot: {
+        desire: clamp(rawSnapshot.desire, 0, 100),
+        threshold: clamp(rawSnapshot.threshold, 85, 100),
+        restraint: clamp(rawSnapshot.restraint, 0, 100),
+        afterglow: clamp(rawSnapshot.afterglow, 0, 100),
+        cooldownUntil: num(rawSnapshot.cooldownUntil) ? rawSnapshot.cooldownUntil : null,
+      },
+    };
+  } catch {
+    return null;
+  }
+}
+
 /** 从记录的 desire_event 读回一笔流水；形状不对返回 null（当作没结算过）。 */
 export function parseDesireEvent(json: string | null): DesireEvent | null {
   if (!json) return null;
@@ -357,25 +500,64 @@ export function parseOpeningBalance(json: string | null): DesireOpeningBalance |
 }
 
 /**
- * 重放事件账：从期初状态起，按剩余流水的原始结算时刻顺序
- * 逐笔重算（衰减、冷却、每日正负上限都用各笔时刻与时区），
- * 感受回退到剩余流水最后一次新写的，没有就回到期初的感受
- * （期初也没有则为空）。返回重放后的状态（写回缓存）与改写
- * 过快照/实际入账量的流水（写回各轮记录）。没有流水时原样
- * 返回期初状态。released 的残值与新极限取原流水快照，不重掷。
+ * 重放事件账：从期初状态起，结算流水与手动调整条目按原始
+ * 时刻同一时间线合并逐笔重算（衰减、冷却、每日正负上限都
+ * 用各笔时刻与时区；同一毫秒结算在调整之前）。调整条目把
+ * 四属性与冷却期钉回它的快照绝对值，不覆盖 feeling、不动
+ * 每日额度簿记——删它之前的轮次，定值不飘；删条目本身，
+ * 账目回退到没有这次调整的样子。感受回退到剩余流水最后一
+ * 次新写的，没有就回到期初的感受（期初也没有则为空）。返
+ * 回重放后的状态（写回缓存）与改写过快照/实际入账量的流
+ * 水（写回各轮记录）；调整条目记的是绝对值，重放不改写。
+ * 没有流水也没有条目时原样返回期初状态。released 的残值
+ * 与新极限取原流水快照，不重掷。
  */
 export function replayDesire(
   opening: DesireOpeningBalance,
   events: DesireEvent[],
+  adjustments: DesireAdjustment[] = [],
 ): { state: DesireState; events: DesireEvent[] } {
-  const ordered = [...events].sort(
-    (a, b) => a.settledAt - b.settledAt || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0),
+  type Entry =
+    | { at: number; order: 0; event: DesireEvent }
+    | { at: number; order: 1; adjustment: DesireAdjustment };
+  const ordered: Entry[] = [
+    ...events.map((event): Entry => ({ at: event.settledAt, order: 0, event })),
+    ...adjustments.map((adjustment): Entry => ({ at: adjustment.adjustedAt, order: 1, adjustment })),
+  ].sort(
+    (a, b) =>
+      a.at - b.at ||
+      a.order - b.order ||
+      (a.order === 0 && b.order === 0
+        ? a.event.key < b.event.key
+          ? -1
+          : a.event.key > b.event.key
+            ? 1
+            : 0
+        : a.order === 1 && b.order === 1
+          ? a.adjustment.id - b.adjustment.id
+          : 0),
   );
   if (!ordered.length) return { state: { ...opening.state }, events: [] };
   // 期初的 lastSettledKey 是事件账上线前的旧簿记，不挡流水重放。
   let state: DesireState = { ...opening.state, lastSettledKey: null };
   const replayed: DesireEvent[] = [];
-  for (const event of ordered) {
+  for (const entry of ordered) {
+    if (entry.order === 1) {
+      const { adjustment } = entry;
+      const decayed = decayedDesireState(state, adjustment.adjustedAt);
+      state = {
+        ...decayed,
+        desire: adjustment.snapshot.desire,
+        threshold: adjustment.snapshot.threshold,
+        restraint: adjustment.snapshot.restraint,
+        afterglow: adjustment.snapshot.afterglow,
+        cooldownUntil: adjustment.snapshot.cooldownUntil,
+        lastSettledAt: adjustment.adjustedAt,
+        lastSettledKey: `adjustment:${adjustment.id}`,
+      };
+      continue;
+    }
+    const { event } = entry;
     state = { ...state, timezone: event.timezone ?? state.timezone };
     const result = settleDesire(
       state,

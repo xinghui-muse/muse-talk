@@ -84,6 +84,8 @@ await build({
   platform: "node",
   format: "esm",
   target: "node22",
+  // 测试直接调空间动作（概要提炼等），需要同样的特权契约接缝。
+  plugins: [seamsPlugin],
 });
 
 const indexHtml = (await readFile(join(root, "client", "index.html"), "utf8"))

@@ -63,6 +63,8 @@ export const qingheClientPack: ClientCharacterPack = {
     sound: "qinghe:sound-enabled",
     voicePlayed: "qinghe:voice-played",
     outbox: "qinghe:queued-messages",
+    logView: "qinghe:log-view",
+    desireStateView: "qinghe:desire-state-view",
   },
   widget: {
     background: "linear-gradient(160deg, #2e4a38, #16241a)",
