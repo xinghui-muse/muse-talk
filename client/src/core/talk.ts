@@ -148,7 +148,10 @@ export type DesireAdjustmentMarker = {
   id: number;
   createdAt: string;
   changes: Partial<
-    Record<"desire" | "restraint" | "threshold" | "afterglow", { from: number; to: number }>
+    Record<
+      "desire" | "restraint" | "threshold" | "afterglow" | "pressure" | "defense",
+      { from: number; to: number }
+    >
   >;
 };
 

@@ -102,7 +102,7 @@ export const sharedMemories = sqliteTable("shared_memories", {
  * desire_opening_balance 是事件账的期初快照
  * （存量状态迁移时落下，删存量轮次不影响它，清空聊天记录时
  * 与缓存一并重置为初始账）。只存空间数据库，不进背景同步、
- * 共享记忆；设置面板可查看与编辑四属性。双系统聊天：整份背景
+ * 共享记忆；设置面板可查看与编辑六属性。双系统聊天：整份背景
  * 只作按需取段的源（fetchBackground），开场和聊天提示常驻的是
  * 同步时预生成的精简核心（background_core：身份语气/档案要点与
  * 共识要点，background_core_archive_hash 记生成时的档案指纹，
@@ -159,12 +159,12 @@ export const chatEpisodes = sqliteTable("chat_episodes", {
 });
 
 /**
- * 欲望张力手动调整条目（设计：docs/DESIRE-TENSION.md 查看与
- * 编辑一节）：主人在设置里把四属性定到目标值时落一笔，不是
+ * 欲望张力手动调整条目（设计：docs/DESIRE-TENSION.md 六属性
+ * 与查看编辑一节）：主人在设置里把六属性定到目标值时落一笔，不是
  * 聊天轮次——不进提示词常驻原文、概要提炼、关键词搜索与背
  * 景同步，她只感受到状态变了。changes 是改了哪几项的
  * { 属性: { from, to } } JSON（to 是调到多少的绝对值），
- * snapshot 是调整后四属性与冷却期状态的 JSON。重放时与每
+ * snapshot 是调整后六属性与冷却期状态的 JSON。重放时与每
  * 轮结算流水按时刻同一时间线合并：删它之前的轮次定值不
  * 飘，删条目本身重放回退。清空聊天记录时一并清、账回初始；
  * 只清记住的事/共享近况不动它。「聊过的话」按时间插安静标

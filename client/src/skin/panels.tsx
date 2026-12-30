@@ -134,8 +134,8 @@ function Reply({
   );
 }
 
-/** 四属性在标记与状态节里的固定顺序。 */
-const DESIRE_ATTRS = ["desire", "restraint", "threshold", "afterglow"] as const;
+/** 六属性在标记与状态节里的固定顺序（比较线成对相邻）。 */
+const DESIRE_ATTRS = ["desire", "restraint", "pressure", "defense", "threshold", "afterglow"] as const;
 type DesireAttr = (typeof DESIRE_ATTRS)[number];
 
 /**
@@ -1122,6 +1122,8 @@ function VoiceTiming({ refreshKey }: { refreshKey: number }) {
 
 type DesireValues = Record<DesireAttr, number>;
 type DesireCurrent = DesireValues & {
+  /** 每属性最近的变化方向：1 涨、−1 落、0 基本没动（服务端按最近五笔结算流水算）。 */
+  trend: Record<DesireAttr, number>;
   stage: "calm" | "warming" | "aching" | "wavering" | "limit";
   afterglowHigh: boolean;
   feeling: string;
@@ -1139,11 +1141,21 @@ function loadDesireView(): { open: boolean; editing: boolean; draft: DesireValue
       editing?: unknown;
       draft?: Partial<Record<DesireAttr, unknown>> | null;
     };
+    // 四属性时代的旧草稿没有压力/防御：按初始值补上，编辑不丢。
     const draft =
       parsed.draft &&
-      DESIRE_ATTRS.every((attr) => typeof parsed.draft?.[attr] === "number")
+      (["desire", "restraint", "threshold", "afterglow"] as const).every(
+        (attr) => typeof parsed.draft?.[attr] === "number",
+      )
         ? (Object.fromEntries(
-            DESIRE_ATTRS.map((attr) => [attr, parsed.draft?.[attr] as number]),
+            DESIRE_ATTRS.map((attr) => [
+              attr,
+              typeof parsed.draft?.[attr] === "number"
+                ? (parsed.draft[attr] as number)
+                : attr === "pressure"
+                  ? 20
+                  : 85,
+            ]),
           ) as DesireValues)
         : null;
     return { open: parsed.open === true, editing: parsed.editing === true && draft !== null, draft };
@@ -1166,9 +1178,11 @@ function rollThreshold(): number {
 
 /**
  * 「她此刻的状态」：与角色档案同级的一节，默认折叠安静不喧
- * 宾夺主。展开显示四属性当前值（数值与细条）、阶段、她自写
- * 的感受与写下时间，每属性一句含义、两条比较线说明。编辑时
- * 渴望/自我调节/余韵用滑杆定到目标值，忍耐极限只给重掷，
+ * 宾夺主。展开显示六属性当前值（数值与细条，数值旁 ←/→ 是
+ * 最近五笔结算的净变化方向、基本没动不显示，编辑时草稿不是
+ * 她的走向所以藏起）、阶段、她自写
+ * 的感受与写下时间，每属性一句含义、三条比较线说明。编辑时
+ * 渴望/自我调节/压力/防御/余韵用滑杆定到目标值，忍耐极限只给重掷，
  * 另有回到初始；保存才落账本条目，取消不落账，数值没变不
  * 落条目。展开状态与编辑草稿随走随存。
  */
@@ -1219,6 +1233,8 @@ function DesireStateSection({ refreshKey }: { refreshKey: number }) {
       draft: {
         desire: Math.round(current.desire),
         restraint: Math.round(current.restraint),
+        pressure: Math.round(current.pressure),
+        defense: Math.round(current.defense),
         threshold: Math.round(current.threshold),
         afterglow: Math.round(current.afterglow),
       },
@@ -1276,6 +1292,15 @@ function DesireStateSection({ refreshKey }: { refreshKey: number }) {
                 <div className="desire-attr-head">
                   <span>{copy.attrs[attr].label}</span>
                   <strong>{value}</strong>
+                  {!view.editing && current.trend[attr] !== 0 && (
+                    <span
+                      className="desire-trend"
+                      role="img"
+                      aria-label={current.trend[attr] > 0 ? "最近在涨" : "最近在落"}
+                    >
+                      {current.trend[attr] > 0 ? "→" : "←"}
+                    </span>
+                  )}
                   {view.editing && draft && attr === "threshold" && (
                     <button
                       className="button small"
@@ -1345,7 +1370,14 @@ function DesireStateSection({ refreshKey }: { refreshKey: number }) {
                   onClick={() =>
                     setView((old) => ({
                       ...old,
-                      draft: { desire: 32, restraint: 70, threshold: rollThreshold(), afterglow: 0 },
+                      draft: {
+                        desire: 32,
+                        restraint: 70,
+                        pressure: 20,
+                        defense: 85,
+                        threshold: rollThreshold(),
+                        afterglow: 0,
+                      },
                     }))
                   }
                 >

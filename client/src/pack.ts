@@ -49,7 +49,7 @@ export type ClientCopy = {
   settingsArchiveDesc: string;
   /**
    * 设置里欲望张力状态一节的全部文案（标题带代词、属性名与
-   * 含义、两条比较线、阶段名、编辑按钮、「聊过的话」里的
+   * 含义、三条比较线、阶段名、编辑按钮、「聊过的话」里的
    * 调整标记）：机制数值由服务端给，说法在角色包。
    */
   desireState: {
@@ -68,12 +68,12 @@ export type ClientCopy = {
     /** 还没写过感受时的占位。 */
     feelingEmpty: string;
     /**
-     * 四属性：全名、标记里用的短名、一句含义说明。比较线说明
-     * （渴望过调节、渴望到极限）挂在各自字段下、含义说明之后，
-     * 不集中成段。
+     * 六属性：全名、标记里用的短名、一句含义说明。比较线说明
+     * （渴望过调节、压力对防御、渴望到极限）挂在各自字段下、
+     * 含义说明之后，不集中成段。
      */
     attrs: Record<
-      "desire" | "restraint" | "threshold" | "afterglow",
+      "desire" | "restraint" | "threshold" | "afterglow" | "pressure" | "defense",
       { label: string; short: string; meaning: string; comparison?: string }
     >;
     /** 进入编辑的按钮。 */

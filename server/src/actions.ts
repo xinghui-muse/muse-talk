@@ -21,7 +21,9 @@ import {
   applyDesireAdjustment,
   decayedDesireState,
   desireStageOf,
+  desireTrend,
   initialDesireState,
+  isLegacyDesireJson,
   openingBalanceOf,
   parseDesireAdjustment,
   parseDesireEvent,
@@ -96,11 +98,13 @@ const MEMORY_LIMIT = 40;
 const segmentSchema = z.object({ emotion: z.string(), text: z.string() });
 /**
  * 欲望张力系统结算字段（可选，搭正式回复/开场的末条气泡，一轮一次）：
- * 变化量服务端钳制 ±15，这里只挡离谱值。
+ * 变化量服务端钳制（渴望/调节/压力 ±15、防御 ±5），这里只挡离谱值。
  */
 const desireSettlementFields = {
   desireShift: z.number().min(-100).max(100).optional(),
   restraintShift: z.number().min(-100).max(100).optional(),
+  pressureShift: z.number().min(-100).max(100).optional(),
+  defenseShift: z.number().min(-100).max(100).optional(),
   released: z.boolean().optional(),
   feeling: z.string().trim().max(200).optional(),
 };
@@ -511,21 +515,26 @@ async function saveOpeningBalance(ctx: Ctx, opening: DesireOpeningBalance) {
 
 /**
  * 装载事件账，缺哪块补哪块：
- * - 期初还没落、也没有流水：存量状态整份作期初（四属性、
+ * - 期初还没落、也没有流水：存量状态整份作期初（六属性、
  *   感受、簿记不丢，删存量轮次不影响它）；连存量状态都没有
  *   就建初始账，期初即初始值。
  * - 期初还没落、却已有流水（不该发生，结算前必先落期初）：
  *   以初始值加首笔快照的忍耐极限兜底，不把当前缓存误作期初
  *   重复计账。
  * - 缓存丢了：从期初重放流水重建。
+ * - 四属性时代的旧账（期初/缓存没有压力、防御）：解析时按
+ *   初始值 20/85 起账、衰减锚点取迁移时刻，在此把六属性
+ *   形态写回一次固定锚点；旧流水/旧条目重放时这两项钉住
+ *   不动（见 desire.ts legacy），现有状态与历史不丢。
  */
 async function loadDesireLedger(ctx: Ctx, timezone?: string): Promise<DesireLedger> {
-  const [openingRaw, cached, entries, adjustments] = await Promise.all([
+  const [openingRaw, cachedRaw, entries, adjustments] = await Promise.all([
     loadSetting(ctx, "desire_opening_balance"),
-    loadDesireState(ctx),
+    loadSetting(ctx, "desire_state"),
     loadDesireEntries(ctx),
     loadDesireAdjustments(ctx),
   ]);
+  const cached = parseDesireState(cachedRaw);
   let opening = parseOpeningBalance(openingRaw);
   if (!opening) {
     if (!entries.length && !adjustments.length) {
@@ -548,10 +557,14 @@ async function loadDesireLedger(ctx: Ctx, timezone?: string): Promise<DesireLedg
       opening = openingBalanceOf(base);
     }
     await saveOpeningBalance(ctx, opening);
+  } else if (isLegacyDesireJson(openingRaw)) {
+    await saveOpeningBalance(ctx, opening);
   }
   let state = cached;
   if (!state) {
     state = replayDesire(opening, entries.map((entry) => entry.event), adjustments).state;
+    await saveDesireState(ctx, state);
+  } else if (isLegacyDesireJson(cachedRaw)) {
     await saveDesireState(ctx, state);
   }
   return { opening, entries, adjustments, state };
@@ -598,8 +611,12 @@ async function settleDesireFromBubble(
     kind: target.kind,
     desireShift: settlement.desireShift ?? 0,
     restraintShift: settlement.restraintShift ?? 0,
+    pressureShift: settlement.pressureShift ?? 0,
+    defenseShift: settlement.defenseShift ?? 0,
     appliedDesireShift: result.appliedDesireShift,
     appliedRestraintShift: result.appliedRestraintShift,
+    appliedPressureShift: result.appliedPressureShift,
+    appliedDefenseShift: result.appliedDefenseShift,
     released: settlement.released === true,
     feeling: feeling ? feeling : null,
     settledAt: now,
@@ -671,12 +688,27 @@ async function replayDesireLedger(ctx: Ctx, opening: DesireOpeningBalance): Prom
   if (first) await db.batch([first, ...rest]);
 }
 
-/** 设置面板「她此刻的状态」的读数：懒衰减后的四属性、阶段与她写下的感受。 */
+/**
+ * 设置面板「她此刻的状态」的读数：懒衰减后的六属性、阶段与
+ * 她写下的感受。trend 是每属性最近的变化方向（1 涨、−1 落、
+ * 0 基本没动），面板在数值旁显 ←/→，从账本流水现算（见
+ * desire.ts desireTrend：最近五笔结算净变化，手动调整不计）。
+ */
 const desireStateSchema = z.object({
   desire: z.number(),
   restraint: z.number(),
   threshold: z.number(),
   afterglow: z.number(),
+  pressure: z.number(),
+  defense: z.number(),
+  trend: z.object({
+    desire: z.number(),
+    restraint: z.number(),
+    threshold: z.number(),
+    afterglow: z.number(),
+    pressure: z.number(),
+    defense: z.number(),
+  }),
   stage: z.enum(["calm", "warming", "aching", "wavering", "limit"]),
   afterglowHigh: z.boolean(),
   feeling: z.string(),
@@ -684,7 +716,20 @@ const desireStateSchema = z.object({
   cooldownUntil: z.string().nullable(),
 });
 
-function desireStateView(state: DesireState, now = Date.now()) {
+/** 账本当前的方向箭头读数（最近五笔结算净变化，手动调整不计）。 */
+function desireTrendOf(ledger: DesireLedger) {
+  return desireTrend(
+    ledger.opening,
+    ledger.entries.map((entry) => entry.event),
+    ledger.adjustments,
+  );
+}
+
+function desireStateView(
+  state: DesireState,
+  trend: ReturnType<typeof desireTrend>,
+  now = Date.now(),
+) {
   const decayed = decayedDesireState(state, now);
   const { stage, afterglowHigh } = desireStageOf(snapshotOf(decayed));
   return {
@@ -692,6 +737,9 @@ function desireStateView(state: DesireState, now = Date.now()) {
     restraint: decayed.restraint,
     threshold: decayed.threshold,
     afterglow: decayed.afterglow,
+    pressure: decayed.pressure,
+    defense: decayed.defense,
+    trend,
     stage,
     afterglowHigh,
     feeling: decayed.feeling,
@@ -709,6 +757,8 @@ const adjustmentMarkerSchema = z.object({
     restraint: z.object({ from: z.number(), to: z.number() }).optional(),
     threshold: z.object({ from: z.number(), to: z.number() }).optional(),
     afterglow: z.object({ from: z.number(), to: z.number() }).optional(),
+    pressure: z.object({ from: z.number(), to: z.number() }).optional(),
+    defense: z.object({ from: z.number(), to: z.number() }).optional(),
   }),
 });
 
@@ -3244,23 +3294,25 @@ export const Actions = {
 
   getDesireState: defineAction({
     description:
-      "返回她此刻的欲望张力状态（设置面板查看用）：懒衰减后的四属性当前值、阶段、余韵是否正高、她自己写下的感受与写下时间、冷却期到何时。只读，不落账。",
+      "返回她此刻的欲望张力状态（设置面板查看用）：懒衰减后的六属性（渴望/自我调节/忍耐极限/余韵/压力/防御完整度）当前值、每属性最近的变化方向（trend，1 涨/−1 落/0 基本没动，取最近五笔结算流水净变化、手动调整不计，面板数值旁显 ←/→）、阶段、余韵是否正高、她自己写下的感受与写下时间、冷却期到何时。只读，不落账。",
     request: z.object({}),
     response: desireStateSchema,
     async handler(ctx) {
       const ledger = await loadDesireLedger(ctx);
-      return desireStateView(ledger.state);
+      return desireStateView(ledger.state, desireTrendOf(ledger));
     },
   }),
 
   adjustDesireState: defineAction({
     description:
-      "手动调整她的欲望张力状态（设置面板编辑保存时调用）：渴望/自我调节/余韵定到目标值（0〜100），忍耐极限只接受重掷出的 85〜100。保存才生效并落一笔账本条目（记调到多少的绝对值与调整后快照），数值没变不落条目；调整不受单轮与每日上限钳制、不占每日额度、不解除冷却、不覆盖她写下的感受，条目不进提示词原文、概要与搜索。「聊过的话」里有对应标记，删标记即重放回退。",
+      "手动调整她的欲望张力状态（设置面板编辑保存时调用）：渴望/自我调节/余韵/压力/防御完整度定到目标值（0〜100），忍耐极限只接受重掷出的 85〜100。保存才生效并落一笔账本条目（记调到多少的绝对值与调整后快照），数值没变不落条目；调整不受单轮与每日上限钳制、不占每日额度、不解除冷却、不覆盖她写下的感受，条目不进提示词原文、概要与搜索。「聊过的话」里有对应标记，删标记即重放回退。",
     request: z.object({
       desire: z.number().int().min(0).max(100).optional(),
       restraint: z.number().int().min(0).max(100).optional(),
       threshold: z.number().int().min(85).max(100).optional(),
       afterglow: z.number().int().min(0).max(100).optional(),
+      pressure: z.number().int().min(0).max(100).optional(),
+      defense: z.number().int().min(0).max(100).optional(),
     }),
     response: z.object({
       changed: z.boolean(),
@@ -3272,7 +3324,7 @@ export const Actions = {
       const now = Date.now();
       const result = applyDesireAdjustment(ledger.state, args, now);
       if (!result.changed) {
-        return { changed: false, adjustment: null, state: desireStateView(ledger.state, now) };
+        return { changed: false, adjustment: null, state: desireStateView(ledger.state, desireTrendOf(ledger), now) };
       }
       const db = ctx.db<typeof schema>();
       const [row] = await db
@@ -3294,26 +3346,36 @@ export const Actions = {
           changes: result.changes,
           snapshot: result.snapshot,
         }),
-        state: desireStateView(state, now),
+        state: desireStateView(state, desireTrendOf(ledger), now),
       };
     },
   }),
 
   deleteDesireAdjustment: defineAction({
     description:
-      "删掉一笔手动调整条目（「聊过的话」里的调整标记）：条目删除后账本按剩余结算流水与调整条目同一时间线重放，四属性与冷却回退到没有这次调整的样子，她写下的感受按剩余流水回退。",
+      "删掉一笔手动调整条目（「聊过的话」里的调整标记）：条目删除后账本按剩余结算流水与调整条目同一时间线重放，六属性与冷却回退到没有这次调整的样子，她写下的感受按剩余流水回退。",
     request: z.object({ id: z.number().int().min(1) }),
     response: z.object({ ok: z.boolean(), state: desireStateSchema }),
     async handler(ctx, args) {
       const ledger = await loadDesireLedger(ctx);
       if (!ledger.adjustments.some((adjustment) => adjustment.id === args.id)) {
-        return { ok: false, state: desireStateView(ledger.state) };
+        return { ok: false, state: desireStateView(ledger.state, desireTrendOf(ledger)) };
       }
       const db = ctx.db<typeof schema>();
       await db.delete(schema.desireAdjustments).where(eq(schema.desireAdjustments.id, args.id));
       await replayDesireLedger(ctx, ledger.opening);
       const state = (await loadDesireState(ctx)) ?? ledger.state;
-      return { ok: true, state: desireStateView(state) };
+      // 重放改写了其后流水的快照，方向箭头按重放后的账本重算。
+      const [entries, adjustments] = await Promise.all([
+        loadDesireEntries(ctx),
+        loadDesireAdjustments(ctx),
+      ]);
+      const trend = desireTrend(
+        ledger.opening,
+        entries.map((entry) => entry.event),
+        adjustments,
+      );
+      return { ok: true, state: desireStateView(state, trend) };
     },
   }),
 

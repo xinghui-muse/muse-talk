@@ -298,13 +298,15 @@ export const CSS = pack.themeCss + `
 .clear-option small { color: var(--muted); font-size: 13px; line-height: 1.55; }
 .clear-scope .hint { padding: 10px 0 0; }
 .clear-scope .choices { margin-top: 10px; }
-/* 「她此刻的状态」：四属性数值加细条，编辑时换滑杆，版面安静。 */
+/* 「她此刻的状态」：六属性数值加细条，编辑时换滑杆，版面安静。 */
 .desire-state { display: grid; gap: 10px; width: 100%; margin-top: 8px; justify-items: start; }
 .desire-stage { color: var(--text); font-size: 14px; font-weight: 700; }
 .desire-stage span { color: var(--muted); font-weight: 400; }
 .desire-attr { display: grid; gap: 4px; width: 100%; }
 .desire-attr-head { display: flex; align-items: center; gap: 10px; font-size: 14px; }
 .desire-attr-head strong { font-variant-numeric: tabular-nums; }
+/* 最近变化方向：安静的小箭头，涨 → 落 ←，不用行情红绿。 */
+.desire-trend { color: var(--muted); font-size: 13px; margin-left: -5px; }
 .desire-attr-head .button { margin-left: auto; }
 .desire-bar { height: 4px; border-radius: 999px; background: var(--fill); overflow: hidden; }
 .desire-bar i { display: block; height: 100%; border-radius: 999px; background: var(--accent); transition: width 0.25s ease; }

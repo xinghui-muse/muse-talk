@@ -35,7 +35,7 @@ export const copy: ClientCopy = {
   settingsArchiveDesc: "她的性格、背景和说话方式。查看和编辑都在这里，改完下一句回复就生效。",
   desireState: {
     heading: "她此刻的状态",
-    desc: "她的渴望、自我调节、忍耐极限与余韵，随相处涨落。展开能看，也能手动调整。",
+    desc: "她的渴望、自我调节、压力、防御、忍耐极限与余韵，随相处涨落。展开能看，也能手动调整。",
     stageLabel: "阶段",
     stages: { calm: "平稳", warming: "升温", aching: "难耐", wavering: "动摇", limit: "到极限" },
     afterglowHighNote: "余韵正高，以满足慵懒为主",
@@ -52,6 +52,17 @@ export const copy: ClientCopy = {
         short: "自我调节",
         meaning: "标准、恐惧、原则与理性判断合起来的抑制力。",
         comparison: "渴望超过自我调节：压不住了，她会主动发起，但仍清醒拿捏分寸。",
+      },
+      pressure: {
+        label: "压力",
+        short: "压力",
+        meaning: "此刻总负荷：外面的要求和心里的冲突加起来，超过她应对得了的程度。",
+      },
+      defense: {
+        label: "防御完整度",
+        short: "防御",
+        meaning: "她自我结构还剩多少完整，高压持续会磨它，休息、被接住慢慢修复。",
+        comparison: "压力高而防御完好是吃力但稳；压力高且防御低，是结构在碎，防御的样子会变形。",
       },
       threshold: {
         label: "忍耐极限",

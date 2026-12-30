@@ -818,13 +818,23 @@ describe("欲望张力查看与编辑", () => {
     const row = space.sqlite
       .prepare("SELECT changes, snapshot FROM desire_adjustments")
       .get() as { changes: string; snapshot: string };
-    assert.deepEqual(JSON.parse(row.snapshot), {
-      desire: 90,
-      threshold: 85,
-      restraint: 50,
-      afterglow: 80,
-      cooldownUntil: null,
-    });
+    const snapshot = JSON.parse(row.snapshot);
+    assert.deepEqual(
+      {
+        ...snapshot,
+        pressure: Math.round(snapshot.pressure),
+        defense: Math.round(snapshot.defense),
+      },
+      {
+        desire: 90,
+        threshold: 85,
+        restraint: 50,
+        afterglow: 80,
+        pressure: 20,
+        defense: 85,
+        cooldownUntil: null,
+      },
+    );
 
     // 阶段分档：渴望回落到升温区，余韵退到不高。
     const warmed = await space.invoke("adjustDesireState", { desire: 50, afterglow: 10 });
@@ -1045,6 +1055,194 @@ describe("欲望张力查看与编辑", () => {
     state = await cooled.invoke("getDesireState", {});
     assert.ok(state.desire >= 10 && state.desire <= 25, "删条目回退到满足后残值");
     assert.ok(state.cooldownUntil, "冷却期状态随快照回退保留");
+  });
+});
+
+// ---- 六属性压力与防御（docs/DESIRE-TENSION.md 六属性体系）----
+// 构造数据直接调空间动作：初始值、单轮与每日钳制、released
+// 落压、信任语境不掉防御、手动调整压力/防御、旧账迁移、
+// 压力衰减与防御修复。不碰任何真实对话与真实账目。
+describe("六属性压力与防御", () => {
+  const settle = async (space: ReturnType<typeof makeSpace>, fields: Record<string, unknown>) => {
+    const turnId = space.insertTurn(new Date(), "说一句", "嗯");
+    await space.invoke("saveReply", {
+      turnId,
+      seq: 1,
+      moreComing: false,
+      segments: [{ emotion: "neutral", text: "嗯" }],
+      ...fields,
+    });
+    return space.invoke("getDesireState", {});
+  };
+
+  test("初始压力 20、防御 85；单轮与每日钳制：压力 ±15/日 25，防御 ±5/日 10", async () => {
+    const space = makeSpace();
+    let state = await space.invoke("getDesireState", {});
+    assert.equal(Math.round(state.pressure), 20, "压力初始值");
+    assert.equal(Math.round(state.defense), 85, "防御完整度初始值");
+
+    state = await settle(space, { pressureShift: 100, defenseShift: -100 });
+    assert.equal(Math.round(state.pressure), 35, "pressureShift 单轮钳制 +15");
+    assert.equal(Math.round(state.defense), 80, "defenseShift 单轮钳制 −5");
+
+    state = await settle(space, { pressureShift: 15, defenseShift: -5 });
+    assert.equal(Math.round(state.pressure), 45, "压力每日正向积累上限 25");
+    assert.equal(Math.round(state.defense), 75, "防御每日磨损合计上限 10");
+
+    state = await settle(space, { pressureShift: 15, defenseShift: -5 });
+    assert.equal(Math.round(state.pressure), 45, "压力当日额度用尽不再涨");
+    assert.equal(Math.round(state.defense), 75, "防御当日额度用尽不再掉");
+  });
+
+  test("released 落压 20 且不占压力负向额度；手动调整压力/防御删条目回退", async () => {
+    const space = makeSpace();
+    const adjusted = await space.invoke("adjustDesireState", { pressure: 60, defense: 44 });
+    assert.deepEqual(adjusted.adjustment.changes.pressure, { from: 20, to: 60 });
+    assert.deepEqual(adjusted.adjustment.changes.defense, { from: 85, to: 44 });
+    assert.equal(Math.round(adjusted.state.pressure), 60);
+    assert.equal(Math.round(adjusted.state.defense), 44);
+
+    let state = await settle(space, { released: true });
+    assert.equal(Math.round(state.pressure), 40, "彻底满足同时卸掉一截负荷，压力落 20");
+    assert.equal(Math.round(state.defense), 44, "released 不动防御完整度");
+
+    state = await settle(space, { pressureShift: -15 });
+    assert.equal(Math.round(state.pressure), 25, "落压不占压力每日负向额度");
+
+    const other = makeSpace();
+    const marker = await other.invoke("adjustDesireState", { pressure: 66, defense: 44 });
+    await other.invoke("deleteDesireAdjustment", { id: marker.adjustment.id });
+    state = await other.invoke("getDesireState", {});
+    assert.equal(Math.round(state.pressure), 20, "删调整条目压力回退初始");
+    assert.equal(Math.round(state.defense), 85, "删调整条目防御回退初始");
+  });
+
+  test("信任语境不掉防御：提示词写明边界，结算落点是调节与压力、防御不降", async () => {
+    const space = makeSpace();
+    await space.invoke("talk", { text: "今天怎么样", ...openingArgs() });
+    const reply = space.dispatches.filter((d) => d.expectsAction === "saveReply").at(-1);
+    assert.ok(reply && reply.prompt.includes("压力 20，防御完整度 85"), "六属性进状态段");
+    assert.ok(
+      reply.prompt.includes("防御完整度下降是损伤，不是亲近"),
+      "状态段写明信任下放下戒备不降防御",
+    );
+    assert.ok(
+      reply.prompt.includes("信任下主动放下戒备不报 defenseShift 负数"),
+      "任务段写明信任时刻的报数口径",
+    );
+
+    // 按提示词口径报数的一轮：调节松、压力降、防御因被接住微升。
+    const state = await settle(space, {
+      restraintShift: -10,
+      pressureShift: -8,
+      defenseShift: 2,
+      feeling: "在他面前不用绷着，是信任",
+    });
+    assert.equal(Math.round(state.restraint), 60, "信任下松下来的是自我调节");
+    assert.equal(Math.round(state.pressure), 12, "信任下压力下降");
+    assert.equal(Math.round(state.defense), 87, "防御完整度不降，被接住微升");
+  });
+
+  test("feeling 写让数值动起来的感受；方向箭头取最近五笔净变化、手动调整不计", async () => {
+    const space = makeSpace();
+    await space.invoke("talk", { text: "今天怎么样", ...openingArgs() });
+    const reply = space.dispatches.filter((d) => d.expectsAction === "saveReply").at(-1);
+    assert.ok(reply, "有正式回复派发");
+    assert.ok(
+      reply.prompt.includes("写这一轮让数值动起来的那个感受，像写给自己看的，不用机制的词"),
+      "状态段与任务段的 feeling 口径是感受注脚、不用机制词",
+    );
+    assert.ok(
+      !reply.prompt.includes("写明此刻浮上来的是哪一种渴望"),
+      "不再让她分类汇报是哪一种渴望",
+    );
+    assert.ok(reply.prompt.includes("不用绷着的安心"), "信任感受换成人话说法");
+    assert.ok(reply.prompt.includes("安心把戒备放下"), "任务段信任口径同为人话");
+
+    // 还没有流水：六个方向都基本没动，面板不显示箭头。
+    let state = await space.invoke("getDesireState", {});
+    assert.deepEqual(state.trend, {
+      desire: 0,
+      restraint: 0,
+      threshold: 0,
+      afterglow: 0,
+      pressure: 0,
+      defense: 0,
+    });
+
+    state = await settle(space, { desireShift: 5, restraintShift: -3, pressureShift: 4 });
+    assert.equal(state.trend.desire, 1, "渴望最近在涨 →");
+    assert.equal(state.trend.restraint, -1, "调节最近在落 ←");
+    assert.equal(state.trend.pressure, 1, "压力最近在涨 →");
+    assert.equal(state.trend.defense, 0, "防御没动不显示");
+    assert.equal(state.trend.threshold, 0, "忍耐极限没重掷不显示");
+    assert.equal(state.trend.afterglow, 0, "余韵没动不显示");
+
+    // 手动调整是大跳变也不计：箭头说的是她在相处里的走向，
+    // 不是主人的手；调整后的快照只作下一笔流水的起点。
+    const adjusted = await space.invoke("adjustDesireState", { desire: 10 });
+    assert.equal(adjusted.state.trend.desire, 1, "手动调低渴望不翻方向箭头");
+
+    // 再结算五笔小幅回落：窗口滑过第一笔，净变化翻成落；
+    // 第一笔的调节变化也滑出窗口，回到基本没动。
+    for (let i = 0; i < 5; i++) state = await settle(space, { desireShift: -2 });
+    assert.equal(state.trend.desire, -1, "最近五笔净回落，方向翻 ←（调整跳变没漏进来）");
+    assert.equal(state.trend.restraint, 0, "旧变化滑出五笔窗口后不显示");
+
+    // 基本没动的死区与慢变量：净变化不足 0.5 不显示，
+    // 防御 +1 这种慢变量的小动要显示。
+    const small = makeSpace();
+    state = await settle(small, { desireShift: 0.4, defenseShift: 1 });
+    assert.equal(state.trend.desire, 0, "净变化不足 0.5 算基本没动");
+    assert.equal(state.trend.defense, 1, "防御慢变量动了 1 也显示 →");
+
+    // 余韵在满足后升起，方向照实显示。
+    const released = makeSpace();
+    state = await settle(released, { released: true });
+    assert.equal(state.trend.afterglow, 1, "released 后余韵升起 →");
+    assert.equal(state.trend.desire, -1, "released 后渴望落到残值 ←");
+  });
+
+  test("四属性旧账迁移：压力/防御按初始起账，旧状态与感受不丢；压力衰减与防御修复", async () => {
+    const space = makeSpace();
+    space.sqlite
+      .prepare("INSERT INTO settings (key, value) VALUES ('desire_state', ?)")
+      .run(
+        JSON.stringify({
+          desire: 44,
+          threshold: 90,
+          restraint: 66,
+          afterglow: 10,
+          feeling: "旧感受",
+          feelingAt: Date.now(),
+          lastSettledAt: Date.now(),
+        }),
+      );
+    const state = await space.invoke("getDesireState", {});
+    assert.equal(Math.round(state.desire), 44, "旧账渴望不丢");
+    assert.equal(Math.round(state.pressure), 20, "压力按初始值起账");
+    assert.equal(Math.round(state.defense), 85, "防御按初始值起账");
+    assert.equal(state.feeling, "旧感受", "旧感受不丢");
+    const stored = space.sqlite
+      .prepare("SELECT value FROM settings WHERE key = 'desire_state'")
+      .get() as { value: string };
+    assert.equal(JSON.parse(stored.value).pressure, 20, "迁移后六属性形态写回固定锚点");
+
+    // 闲置 48 小时：压力衰减到下限 10，低压时段防御修复 +4。
+    const idle = makeSpace();
+    await idle.invoke("adjustDesireState", { pressure: 30, defense: 80 });
+    const row = idle.sqlite
+      .prepare("SELECT value FROM settings WHERE key = 'desire_state'")
+      .get() as { value: string };
+    const saved = JSON.parse(row.value);
+    saved.lastSettledAt -= 48 * 3_600_000;
+    saved.loadSettledAt -= 48 * 3_600_000;
+    idle.sqlite
+      .prepare("UPDATE settings SET value = ? WHERE key = 'desire_state'")
+      .run(JSON.stringify(saved));
+    const decayed = await idle.invoke("getDesireState", {});
+    assert.equal(Math.round(decayed.pressure), 10, "压力闲置衰减下限 10");
+    assert.equal(Math.round(decayed.defense), 84, "压力低于 40 时防御每 24 小时修复 +2");
   });
 });
 
