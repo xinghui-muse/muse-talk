@@ -67,13 +67,15 @@ export type ClientCopy = {
     feelingLabel: string;
     /** 还没写过感受时的占位。 */
     feelingEmpty: string;
-    /** 四属性：全名、标记里用的短名、一句含义说明。 */
+    /**
+     * 四属性：全名、标记里用的短名、一句含义说明。比较线说明
+     * （渴望过调节、渴望到极限）挂在各自字段下、含义说明之后，
+     * 不集中成段。
+     */
     attrs: Record<
       "desire" | "restraint" | "threshold" | "afterglow",
-      { label: string; short: string; meaning: string }
+      { label: string; short: string; meaning: string; comparison?: string }
     >;
-    /** 两条比较线的说明（渴望过调节、渴望到极限）。 */
-    comparisonLines: string[];
     /** 进入编辑的按钮。 */
     editLabel: string;
     /** 保存编辑的按钮。 */
@@ -131,7 +133,9 @@ export type ClientCharacterPack = {
    *  连续对话里还没派出去的排队消息，刷新后接着排；logView 是
    *  「聊过的话」面板的界面状态（开没开、翻到哪一页、滚动锚点），
    *  刷新后回到原地；desireStateView 是设置里状态一节的展开
-   *  状态与编辑中草稿，刷新后还在。 */
+   *  状态与编辑中草稿，刷新后还在；composerDraft 是输入框里还
+   *  没发出去的草稿，刷新后恢复，已发出的文字发送当下就清掉、
+   *  不恢复，免得误触重发。 */
   storageKeys: {
     scene: string;
     sound: string;
@@ -139,6 +143,7 @@ export type ClientCharacterPack = {
     outbox: string;
     logView: string;
     desireStateView: string;
+    composerDraft: string;
   };
   /** 主屏小组件的底色、字色、头像光圈与裁切位置。 */
   widget: { background: string; color: string; ring: string; cropPosition: string };

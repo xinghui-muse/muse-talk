@@ -21,7 +21,7 @@ function tools(actionNames: string[]): ChatTool[] {
       function: {
         name: "call_action",
         description:
-          "调用本应用的一个动作（与空间版 agent 调用动作相同）。开场用 saveOpening 送回，回复用 saveReply 送回（多条气泡带 seq/moreComing，末条 moreComing 为 false），需要核背景用 fetchBackground 调取，值得记住的事用 remember，共享记忆同步用 syncBackgroundFile 与 syncSharedMemory 送回，聊天历史提炼用 saveChatEpisodes 送回概要卡片——都按任务提示里点名的动作与参数形状调用。",
+          "调用本应用的一个动作（与空间版 agent 调用动作相同）。开场用 saveOpening 送回，回复用 saveReply 送回（多条气泡带 seq/moreComing，末条 moreComing 为 false），需要核背景用 fetchBackground 调取，决策门核验补条走 saveReply/saveOpening 带 gateSupplement、核完用 finishGateCheck 收尾，值得记住的事用 remember，共享记忆同步用 syncBackgroundFile 与 syncSharedMemory 送回，聊天历史提炼用 saveChatEpisodes 送回概要卡片——都按任务提示里点名的动作与参数形状调用。",
         parameters: {
           type: "object",
           properties: {

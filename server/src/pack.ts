@@ -99,6 +99,29 @@ export type SyncCopy = {
   syncBackgroundDescription: string;
 };
 
+/**
+ * 决策门触发松紧：不同应用场景触发条件不一样，由部署方在角色包
+ * 里选，代码只认接缝、不写死场景。conservative 保守档（陪聊
+ * 默认）：只有明确的历史事实断言才触发，避免过度触发，拿不准
+ * 倾向不触发。standard 标准档：明确断言触发，含蓄但带具体
+ * 旧事内容的也算，拿不准看有没有具体内容。strict 严格核验档
+ * （讨论/研究类）：凡把过去说成事实的都触发，含蓄的也算，
+ * 拿不准按含断言判。哪一档都不核对对方内心/记忆/意图的推断
+ * 调侃与态度语气——原文裁决不了，不算历史断言。
+ */
+export type GateStrictness = "conservative" | "standard" | "strict";
+
+/** 决策门配置（部署可配）：松紧档位加可选的定性补充标准。 */
+export type GateConfig = {
+  strictness: GateStrictness;
+  /**
+   * 部署方填的定性补充标准（可选，一段话）：进判定提示，说明
+   * 本场景什么算、什么不算需要核验的历史断言（如剧情类按世界
+   * 设定写明哪些设定事实要核）。不填就只按档位判。
+   */
+  standard?: string;
+};
+
 /** 服务端角色包：空间服务端用到的全部角色专属内容。 */
 export type ServerCharacterPack = {
   identity: CharacterIdentity;
@@ -124,6 +147,13 @@ export type ServerCharacterPack = {
    * （如 Muse 本人的嗓音），不写死在空间代码里。
    */
   voice: { id: string; language: string } | null;
+  /**
+   * 决策门触发标准（部署可配，见 GateConfig）：不填按保守档——
+   * 只有明确历史事实断言才触发、避免过度触发。场景不同选不同
+   * 档：陪聊保守，讨论/研究类可放宽到标准或严格核验，剧情类
+   * 按世界设定在 standard 里写明。
+   */
+  gate?: GateConfig;
 };
 
 /** 把模板里的 {{key}} 换成 vars[key]；没给的占位符原样保留。 */

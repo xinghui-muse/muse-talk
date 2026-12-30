@@ -28,6 +28,12 @@ export const turns = sqliteTable("turns", {
   // （key 同为 opening:<id>，重放按 key 去重）。删轮删事件并
   // 重放剩余流水回退账目与感受。短应答不结算、为 null。
   desireEvent: text("desire_event"),
+  // 决策门判定记录（JSON 数组，见 talk.ts GateCheck）：每条正式
+  // 回复末条气泡一笔——自判调取、决策门触发/未触发/失败、判出
+  // 的历史断言要点与核验结果（用户发新一轮作废的记 expired
+  // 留痕）。判定/核验后台跑、不占界面思考态。只供日后统计
+  // 触发率与漏判，界面不显示；删轮/清空随轮次一并清。
+  gateChecks: text("gate_checks"),
 });
 
 /** 一次进入空间时角色先开口的开场：按进入时的本地时间现生成。 */
@@ -47,6 +53,9 @@ export const openings = sqliteTable("openings", {
   // 欲望张力结算事件（JSON，见 desire.ts DesireEvent）：开场
   // 末条气泡结算时落在这里，并镜像到 turns 里的开场轮。
   desireEvent: text("desire_event"),
+  // 决策门判定记录（JSON 数组，见 turns.gate_checks）：开场含
+  // 历史断言同样过门，记录落在这里（开场轮镜像不重复记）。
+  gateChecks: text("gate_checks"),
 });
 
 /**

@@ -5,9 +5,14 @@
 // 在用户气泡里逐行累积、生成期间堆积；她没在说话、只在等
 // 回复时占位是角色包的等待文案，她说话时占位照常邀你接着
 // 说。角色说话且没打字时右圆钮是停止，打了字就变回发送。
+// 输入框草稿存本地、刷新恢复；文字一经发出当下就从输入框
+// 和存档里一起移掉，输入框回到空的待输入状态，她回复到达
+// 时不会还挂着已发文字让人误触重发。等待期间新打的未发草
+// 稿是另一段，回复到达不动它，刷新后照常恢复。
 // 语音输入：点麦克风开始录音、再点结束，浏览器自带识别
 // 切段转写，转好一段就作为一段文字进用户气泡、走连续对话
-// 派给她（和打字连发同一条路）；正在识别的半句只占位预览。
+// 派给她（和打字连发同一条路），不进输入框、也不动框里未
+// 发的草稿；正在识别的半句只占位预览。
 // 录音期间和打字一样顶住「用户停下来了」——她短应答后在听
 // 时，用户还在说就先不发停下来了。
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
@@ -72,8 +77,28 @@ function recognitionLang(herLines: string[]): string {
   return latin > cjk * 2 && latin >= 8 ? "en-GB" : "zh-CN";
 }
 
+const DRAFT_KEY = pack.storageKeys.composerDraft;
+
+/** 未发草稿的本地存档：读不出来就当没有，不挡输入。 */
+function loadDraft(): string {
+  try {
+    return localStorage.getItem(DRAFT_KEY) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+function persistDraft(text: string) {
+  try {
+    if (text) localStorage.setItem(DRAFT_KEY, text);
+    else localStorage.removeItem(DRAFT_KEY);
+  } catch {
+    // 存不了就只在本次页面内保持。
+  }
+}
+
 export function Composer({ state }: { state: TalkState }) {
-  const [draft, setDraft] = useState("");
+  const [draft, setDraft] = useState(loadDraft);
   const hasDraft = draft.trim() !== "";
   const canStop = state.mood === "speaking" && !hasDraft;
   const waiting = state.waitingFor !== null && state.mood !== "speaking";
@@ -128,11 +153,20 @@ export function Composer({ state }: { state: TalkState }) {
     return () => clearInterval(timer);
   }, [waiting]);
 
+  // 改草稿与存档同步走：发出当下先把已发文字从框里和存档
+  // 里移掉再派给她，刷新/重进也不会把已发的带回来重发；等
+  // 待期间新打的草稿走同一条路存着，回复到达不碰它。
+  function updateDraft(text: string) {
+    setDraft(text);
+    persistDraft(text);
+  }
+
   function submit(event: FormEvent) {
     event.preventDefault();
     if (!hasDraft) return;
-    void talk.send(draft);
-    setDraft("");
+    const text = draft;
+    updateDraft("");
+    talk.send(text);
   }
 
   const placeholder = voice.recording
@@ -166,7 +200,7 @@ export function Composer({ state }: { state: TalkState }) {
         <input
           {...FIELDS.talk.text}
           value={draft}
-          onChange={(e) => setDraft(e.target.value)}
+          onChange={(e) => updateDraft(e.target.value)}
           onKeyDown={(e) => {
             // 输入法选词的回车不发送。
             if (e.key === "Enter" && e.nativeEvent.isComposing) e.preventDefault();

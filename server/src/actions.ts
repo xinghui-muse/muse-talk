@@ -14,7 +14,7 @@
 // 页面靠轮询拿回复，多条气泡逐条轮询到、逐条播放。
 import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
 import { privileged } from "@space/privileged";
-import { and, asc, desc, eq, gte, inArray, isNotNull, lt, lte, ne, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, gte, inArray, isNotNull, lt, lte, ne, or, sql } from "drizzle-orm";
 import type { BatchItem } from "drizzle-orm/batch";
 import { fillTemplate, pack } from "./pack";
 import {
@@ -50,12 +50,16 @@ import {
   character,
   distillationPrompt,
   EMOTIONS,
+  gateJudgmentPrompt,
+  gateStrictness,
+  gateVerificationPrompt,
   isEmotion,
   lastInteractionLabel,
   openingPrompt,
   replyPrompt,
   syncPrompt,
   type Bubble,
+  type GateCheck,
   type HistoryEntry,
   type LocalTime,
   type PromptContext,
@@ -105,6 +109,8 @@ const bubbleSchema = z.object({
   moreComing: z.boolean(),
   /** 带 <我在听> 标记的短应答为 true；标记已从文字里摘掉。 */
   listening: z.boolean().optional(),
+  /** 决策门核验后补的气泡为 true；界面照常播放，不再过门。 */
+  gate: z.boolean().optional(),
   segments: z.array(segmentSchema),
 });
 const turnSchema = z.object({
@@ -119,6 +125,11 @@ const turnSchema = z.object({
   /** 多条气泡（seq/moreComing）；旧记录为 null，页面按单条处理。 */
   bubbles: z.array(bubbleSchema).nullable(),
   moreComing: z.boolean(),
+  /** 决策门判定/核验在后台跑（行级 moreComing 暂留、末条气泡本身
+   *  已说完）：界面不显示思考、不锁输入，快段落下即本轮完成；
+   *  补条到了自然追加。快系统自判补条在途时为 false，那条等待
+   *  照旧显示（末条气泡 moreComing 为 true）。 */
+  gatePending: z.boolean(),
   repliedAt: z.string().nullable(),
   error: z.string().nullable(),
 });
@@ -161,7 +172,14 @@ function mergeBubble(existingJson: string | null, legacySegments: string | null,
   return [...bySeq.values()].sort((a, b) => a.seq - b.seq);
 }
 
+/** 行级 moreComing 暂留但末条气泡已说完 = 决策门后台判定/核验
+ *  在途（自判补条在途时末条气泡自己的 moreComing 为 true）。 */
+function gatePendingOf(bubbles: Bubble[] | null, rowMoreComing: number): boolean {
+  return rowMoreComing === 1 && !!bubbles?.length && !bubbles.at(-1)?.moreComing;
+}
+
 function toTurn(row: TurnRow) {
+  const bubbles = parseBubbles(row.bubbles);
   return {
     id: row.id,
     kind: row.kind,
@@ -170,8 +188,9 @@ function toTurn(row: TurnRow) {
     createdAt: row.createdAt.toISOString(),
     dispatched: row.dispatched === 1,
     segments: parseSegments(row.segments),
-    bubbles: parseBubbles(row.bubbles),
+    bubbles,
     moreComing: row.moreComing === 1,
+    gatePending: gatePendingOf(bubbles, row.moreComing),
     repliedAt: row.repliedAt ? row.repliedAt.toISOString() : null,
     error: row.error,
   };
@@ -184,6 +203,8 @@ const openingSchema = z.object({
   segments: z.array(segmentSchema).nullable(),
   bubbles: z.array(bubbleSchema).nullable(),
   moreComing: z.boolean(),
+  /** 决策门后台判定/核验在途，口径同 turnSchema.gatePending。 */
+  gatePending: z.boolean(),
   repliedAt: z.string().nullable(),
   error: z.string().nullable(),
 });
@@ -191,13 +212,15 @@ const openingSchema = z.object({
 type OpeningRow = typeof schema.openings.$inferSelect;
 
 function toOpening(row: OpeningRow) {
+  const bubbles = parseBubbles(row.bubbles);
   return {
     id: row.id,
     createdAt: row.createdAt.toISOString(),
     dispatched: row.dispatched === 1,
     segments: parseSegments(row.segments),
-    bubbles: parseBubbles(row.bubbles),
+    bubbles,
     moreComing: row.moreComing === 1,
+    gatePending: gatePendingOf(bubbles, row.moreComing),
     repliedAt: row.repliedAt ? row.repliedAt.toISOString() : null,
     error: row.error,
   };
@@ -1020,6 +1043,374 @@ async function loadPromptContext(
   };
 }
 
+/**
+ * 决策门（双系统聊天的第二道触发，判定提示与核验提示在
+ * talk.ts）：快段正式回复/开场末条气泡落下后，若快系统没有自判
+ * 调取（没有先发 moreComing 气泡再补条），服务端用同一个 LLM
+ * 独立判断这段已出口的话是否含历史断言；含则唤起现有慢系统
+ * ——同一套 fetchBackground 调取与补条落库/播放，决策门只新增
+ * 触发判断这一格。两道触发取并集：自判唤起 ∪ 决策门唤起。
+ * 快段照常先落、先播，落下即本轮界面完成：判定与核验是后台
+ * 事，不占思考态、不锁输入（状态字段 gatePending 标明在途，
+ * 页面静默轮询、补条到了自然追加，核对无误全程无感）；判无
+ * 断言或判定失败就清掉，行为退回自判版，不阻塞不报错。用户
+ * 在核验完成前发了新一轮，过期决策门作废（outcome 记
+ * expired、断言要点留痕），补条迟到直接丢弃、不串到新一轮
+ * 后面——订正错过窗口比迟到订正更不打扰。快系统自判补条的
+ * 等待（气泡 moreComing）保持思考态不变，只有决策门这条后
+ * 台线不显示。补条本身带 gate 标记不再过门，防递归；同一气
+ * 泡重试按判定记录去重。判定与核验结果记在该轮 gate_checks，
+ * 供日后统计，界面不显示。
+ */
+type GateTarget =
+  | { kind: "turn"; turnId: number; userText: string }
+  | { kind: "opening"; openingId: number; userText: string };
+
+function parseGateChecks(json: string | null): GateCheck[] {
+  if (!json) return [];
+  try {
+    const parsed = JSON.parse(json) as GateCheck[];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * 这条末条气泡怎么过门：self 是快系统已自判调取（紧挨着的上一
+ * 条是 moreComing 的正式气泡，这条是核完的补条），judge 是没
+ * 自判、要决策门独立判断，skip 是已判过（重试）或后面已有更
+ * 新的气泡（旧气泡重试，不再补判串轮）。
+ */
+function gatePlan(bubbles: Bubble[], seq: number, checks: GateCheck[]): "self" | "judge" | "skip" {
+  if (checks.some((check) => check.seq === seq)) return "skip";
+  if (bubbles.some((bubble) => bubble.seq > seq)) return "skip";
+  const prev = bubbles.find((bubble) => bubble.seq === seq - 1);
+  if (prev && prev.moreComing && !prev.listening && !prev.gate) return "self";
+  return "judge";
+}
+
+async function writeGateChecks(ctx: Ctx, target: GateTarget, checks: GateCheck[]) {
+  const db = ctx.db<typeof schema>();
+  const json = JSON.stringify(checks);
+  if (target.kind === "turn") {
+    await db.update(schema.turns).set({ gateChecks: json }).where(eq(schema.turns.id, target.turnId));
+  } else {
+    await db
+      .update(schema.openings)
+      .set({ gateChecks: json })
+      .where(eq(schema.openings.id, target.openingId));
+  }
+}
+
+async function readGateChecks(ctx: Ctx, target: GateTarget): Promise<GateCheck[] | null> {
+  const db = ctx.db<typeof schema>();
+  if (target.kind === "turn") {
+    const [row] = await db
+      .select({ gateChecks: schema.turns.gateChecks })
+      .from(schema.turns)
+      .where(eq(schema.turns.id, target.turnId))
+      .limit(1);
+    return row ? parseGateChecks(row.gateChecks) : null;
+  }
+  const [row] = await db
+    .select({ gateChecks: schema.openings.gateChecks })
+    .from(schema.openings)
+    .where(eq(schema.openings.id, target.openingId))
+    .limit(1);
+  return row ? parseGateChecks(row.gateChecks) : null;
+}
+
+/** 落一笔判定记录（同 seq 替换，判定与结果更新都走这里）。 */
+async function recordGateCheck(ctx: Ctx, target: GateTarget, check: GateCheck) {
+  const checks = (await readGateChecks(ctx, target)) ?? [];
+  const next = [...checks.filter((c) => c.seq !== check.seq), check].sort((a, b) => a.seq - b.seq);
+  await writeGateChecks(ctx, target, next);
+}
+
+/** 更新某笔判定的核验结果；记录不在了（轮次已删）静默放弃。
+ *  已作废（expired）的记录不被迟到的核验收尾复活。 */
+async function updateGateOutcome(
+  ctx: Ctx,
+  target: GateTarget,
+  seq: number,
+  patch: Partial<GateCheck>,
+): Promise<boolean> {
+  const checks = await readGateChecks(ctx, target);
+  if (!checks) return false;
+  const existing = checks.find((check) => check.seq === seq);
+  if (!existing) return false;
+  if (existing.outcome === "expired" && patch.outcome && patch.outcome !== "expired") return false;
+  await recordGateCheck(ctx, target, { ...existing, ...patch, outcomeAt: new Date().toISOString() });
+  return true;
+}
+
+/**
+ * 行级 moreComing：判定/核验在途暂留 1，页面据 gatePending
+ * 静默轮询等可能的补条，不显示思考（气泡本身的 moreComing
+ * 照实为 false，快段照常先播、本轮界面已完成）；开场镜像轮
+ * 同步。清掉时只清行级标志，不动气泡。
+ */
+async function setGateMoreComing(ctx: Ctx, target: GateTarget, more: boolean) {
+  const db = ctx.db<typeof schema>();
+  if (target.kind === "turn") {
+    await db
+      .update(schema.turns)
+      .set({ moreComing: more ? 1 : 0 })
+      .where(eq(schema.turns.id, target.turnId));
+  } else {
+    await db
+      .update(schema.openings)
+      .set({ moreComing: more ? 1 : 0 })
+      .where(eq(schema.openings.id, target.openingId));
+    await db
+      .update(schema.turns)
+      .set({ moreComing: more ? 1 : 0 })
+      .where(eq(schema.turns.openingId, target.openingId));
+  }
+}
+
+/**
+ * 作废一处在途的决策门：判定还没落记录（判定调用在飞）就先
+ * 留一笔 expired 墓碑，判定回来时认它、不再唤起核验；已记
+ * pending 的改记 expired，断言要点留痕。末条是自判补条在途
+ * （气泡 moreComing）或短应答/决策门补条本身的不动——自判等
+ * 待保持思考态，不归决策门作废。
+ */
+async function expireGateTarget(ctx: Ctx, target: GateTarget, bubbles: Bubble[]) {
+  const last = bubbles.at(-1);
+  if (!last || last.moreComing) return;
+  if (last.gate || last.listening) {
+    await setGateMoreComing(ctx, target, false).catch(() => {});
+    return;
+  }
+  const checks = (await readGateChecks(ctx, target)) ?? [];
+  const existing = checks.find((check) => check.seq === last.seq);
+  const now = new Date().toISOString();
+  if (!existing) {
+    await recordGateCheck(ctx, target, {
+      seq: last.seq,
+      at: now,
+      trigger: "gate",
+      assertions: [],
+      strictness: gateStrictness(),
+      outcome: "expired",
+      outcomeAt: now,
+    }).catch(() => {});
+  } else if (existing.outcome === "pending") {
+    await recordGateCheck(ctx, target, { ...existing, outcome: "expired", outcomeAt: now }).catch(
+      () => {},
+    );
+  }
+  await setGateMoreComing(ctx, target, false).catch(() => {});
+}
+
+/**
+ * 用户发了新一轮（或新开场生成）：此前所有在途的决策门判定/
+ * 核验一律作废，补条不得串到新一轮后面冒充新回复。只扫行级
+ * moreComing 暂留的行；自判补条在途的行末条气泡 moreComing
+ * 为 true，expireGateTarget 会放过。
+ */
+async function expirePendingGateChecks(ctx: Ctx) {
+  const db = ctx.db<typeof schema>();
+  const turnRows = await db.select().from(schema.turns).where(eq(schema.turns.moreComing, 1));
+  for (const row of turnRows) {
+    if (row.kind === "opening") continue; // 开场镜像随 openings 一起处理
+    const bubbles = parseBubbles(row.bubbles) ?? [];
+    if (gatePendingOf(bubbles, row.moreComing))
+      await expireGateTarget(ctx, { kind: "turn", turnId: row.id, userText: row.userText }, bubbles);
+  }
+  const openingRows = await db
+    .select()
+    .from(schema.openings)
+    .where(eq(schema.openings.moreComing, 1));
+  for (const row of openingRows) {
+    const bubbles = parseBubbles(row.bubbles) ?? [];
+    if (gatePendingOf(bubbles, row.moreComing))
+      await expireGateTarget(ctx, { kind: "opening", openingId: row.id, userText: "" }, bubbles);
+  }
+}
+
+/**
+ * 这处决策门是否已被新对话 supersede：用户已发更新的一轮、
+ * 同轮已有更新的正式气泡（合并派发的响应），或开场之后用户
+ * 已开口。作废的兜底检查——talk 派发时已主动 expire，这里
+ * 挡判定/核验与新一轮并发的竞态。
+ */
+async function gateSuperseded(ctx: Ctx, target: GateTarget, seq: number): Promise<boolean> {
+  const db = ctx.db<typeof schema>();
+  if (target.kind === "turn") {
+    const [newer] = await db
+      .select({ id: schema.turns.id })
+      .from(schema.turns)
+      .where(and(gt(schema.turns.id, target.turnId), ne(schema.turns.kind, "opening")))
+      .limit(1);
+    if (newer) return true;
+    const [row] = await db
+      .select({ bubbles: schema.turns.bubbles })
+      .from(schema.turns)
+      .where(eq(schema.turns.id, target.turnId))
+      .limit(1);
+    const bubbles = parseBubbles(row?.bubbles ?? null) ?? [];
+    return bubbles.some((bubble) => bubble.seq > seq && !bubble.gate);
+  }
+  const [opening] = await db
+    .select()
+    .from(schema.openings)
+    .where(eq(schema.openings.id, target.openingId))
+    .limit(1);
+  if (!opening) return true;
+  const [spoken] = await db
+    .select({ id: schema.turns.id })
+    .from(schema.turns)
+    .where(and(ne(schema.turns.kind, "opening"), gt(schema.turns.createdAt, opening.createdAt)))
+    .limit(1);
+  if (spoken) return true;
+  const bubbles = parseBubbles(opening.bubbles) ?? [];
+  return bubbles.some((bubble) => bubble.seq > seq && !bubble.gate);
+}
+
+const gateJudgmentSchema = z.object({
+  hasHistoricalAssertion: z.boolean(),
+  assertions: z.array(z.string().trim().min(1).max(300)).max(6),
+});
+
+/**
+ * 跑决策门，返回行级 moreComing 最终是否还留着（核验在后台
+ * 跑为 true，页面据 gatePending 静默轮询、不显示思考；其余
+ * false）。调用前调用方已把气泡落存，judge 时行级 moreComing
+ * 已暂留 1。判定期间用户已发新一轮的，记 expired 作废、不唤
+ * 起核验。任何失败都静默降级：记一笔、清标志、照常回复。
+ */
+async function runDecisionGate(
+  ctx: Ctx,
+  target: GateTarget,
+  plan: "self" | "judge",
+  seq: number,
+  fastText: string,
+): Promise<boolean> {
+  const at = new Date().toISOString();
+  if (plan === "self") {
+    await recordGateCheck(ctx, target, {
+      seq,
+      at,
+      trigger: "self",
+      assertions: [],
+      outcome: "selfVerified",
+      outcomeAt: at,
+    }).catch(() => {});
+    return false;
+  }
+  const startedAt = Date.now();
+  let judgment: z.infer<typeof gateJudgmentSchema>;
+  try {
+    const { sections } = await loadArchive(ctx);
+    if (!ctx.inference?.complete) throw new Error("inference unavailable");
+    judgment = await ctx.inference.complete(
+      gateJudgmentPrompt({ name: archiveName(sections), userText: target.userText, fastText }),
+      { schema: gateJudgmentSchema, timeout_secs: 20 },
+    );
+  } catch {
+    // 判定期间已被新一轮作废：保留 expired 留痕，不改记失败。
+    const existing = ((await readGateChecks(ctx, target)) ?? []).find((c) => c.seq === seq);
+    if (existing?.outcome !== "expired") {
+      await recordGateCheck(ctx, target, {
+        seq,
+        at,
+        trigger: "error",
+        assertions: [],
+        strictness: gateStrictness(),
+        judgedMs: Date.now() - startedAt,
+        outcome: "failed",
+        outcomeAt: new Date().toISOString(),
+      }).catch(() => {});
+    }
+    await setGateMoreComing(ctx, target, false).catch(() => {});
+    return false;
+  }
+  const judgedMs = Date.now() - startedAt;
+  const assertions = judgment.assertions.map((a) => a.trim()).filter(Boolean);
+  const hasAssertion = judgment.hasHistoricalAssertion || assertions.length > 0;
+  if (!hasAssertion) {
+    await recordGateCheck(ctx, target, {
+      seq,
+      at,
+      trigger: "none",
+      assertions: [],
+      strictness: gateStrictness(),
+      judgedMs,
+      outcome: "none",
+      outcomeAt: new Date().toISOString(),
+    }).catch(() => {});
+    await setGateMoreComing(ctx, target, false).catch(() => {});
+    return false;
+  }
+  const check: GateCheck = {
+    seq,
+    at,
+    trigger: "gate",
+    assertions: assertions.length ? assertions : [fastText.slice(0, 300)],
+    strictness: gateStrictness(),
+    judgedMs,
+    outcome: "pending",
+  };
+  // 判定期间用户已发新一轮（作废墓碑已落或新轮次已在）：记
+  // expired、断言要点留痕，不唤起核验，补条不串轮。
+  const prior = ((await readGateChecks(ctx, target)) ?? []).find((c) => c.seq === seq);
+  if (prior?.outcome === "expired" || (await gateSuperseded(ctx, target, seq))) {
+    await recordGateCheck(ctx, target, {
+      ...check,
+      outcome: "expired",
+      outcomeAt: new Date().toISOString(),
+    }).catch(() => {});
+    await setGateMoreComing(ctx, target, false).catch(() => {});
+    return false;
+  }
+  await recordGateCheck(ctx, target, check).catch(() => {});
+  // 判定期间这一轮可能已被删掉：不唤起核验，不串轮。
+  if ((await readGateChecks(ctx, target)) === null) return false;
+  let dispatched = false;
+  try {
+    const db = ctx.db<typeof schema>();
+    const [memories, { sections }] = await Promise.all([
+      db.select().from(schema.memories).orderBy(asc(schema.memories.id)).limit(MEMORY_LIMIT),
+      loadArchive(ctx),
+    ]);
+    const prompt = gateVerificationPrompt({
+      name: archiveName(sections),
+      turnId: target.kind === "turn" ? target.turnId : undefined,
+      openingId: target.kind === "opening" ? target.openingId : undefined,
+      seq,
+      userText: target.userText,
+      fastText,
+      assertions: check.assertions,
+      context: await loadPromptContext(ctx, sections),
+      archive: renderArchive(sections),
+      memories: memories.map((m) => m.text),
+    });
+    // 拼提示期间用户发了新一轮：作废，不唤起核验。
+    const current = ((await readGateChecks(ctx, target)) ?? []).find((c) => c.seq === seq);
+    if (current?.outcome === "expired" || (await gateSuperseded(ctx, target, seq))) {
+      await updateGateOutcome(ctx, target, seq, { outcome: "expired" }).catch(() => {});
+      await setGateMoreComing(ctx, target, false).catch(() => {});
+      return false;
+    }
+    const result = await ctx.agent.spawnTask(prompt, {
+      expectsAction: "finishGateCheck",
+      allowParallel: true,
+    });
+    dispatched = result.ok;
+  } catch {
+    dispatched = false;
+  }
+  if (!dispatched) {
+    await updateGateOutcome(ctx, target, seq, { outcome: "failed" }).catch(() => {});
+    await setGateMoreComing(ctx, target, false).catch(() => {});
+    return false;
+  }
+  return true;
+}
+
 /** 常驻选段（episodes.ts）转提示历史条目：原文轮次加省略范围标记。 */
 function toHistoryEntries(resident: ResidentEntry[]): HistoryEntry[] {
   return resident.map((entry) =>
@@ -1411,6 +1802,9 @@ export const Actions = {
       }
       if (!row) throw new Error("这句话没能保存下来");
       const turnRow = row;
+      // 用户已往下聊：此前在途的决策门判定/核验作废（记
+      // expired 留痕），过期补条不串到这一轮后面。
+      await expirePendingGateChecks(ctx).catch(() => {});
       // 常驻历史：还没提炼成概要的全部轮次原文（通常是今天聊的，
       // 上午聊的到下午还在），不足 10 轮补已提炼尾巴，超预算
       // 中间省略标明；这一轮本身在「这次对方说的话」里，不进历史。
@@ -1478,12 +1872,15 @@ export const Actions = {
   }),
 
   saveReply: defineAction({
-    description: `Muse 的 agent 用这个动作送回${character.name}的文字回复，多条气泡协议：同一轮每条带 turnId 与 seq（一轮连说里短应答与正式回复接着编号，起始 seq 见派发提示），后面还有补条时 moreComing 为 true、末条为 false；segments 是一句一个 { emotion, text }，emotion 取 ${EMOTIONS.join("、")} 之一，text 为简体中文。简短应答带 <我在听> 标记时把标记写在句子里，服务端摘掉标记、只记在听标志，文字与语音都不带标记。同 turnId+seq 重试去重。`,
+    description: `Muse 的 agent 用这个动作送回${character.name}的文字回复，多条气泡协议：同一轮每条带 turnId 与 seq（一轮连说里短应答与正式回复接着编号，起始 seq 见派发提示），后面还有补条时 moreComing 为 true、末条为 false；segments 是一句一个 { emotion, text }，emotion 取 ${EMOTIONS.join("、")} 之一，text 为简体中文。简短应答带 <我在听> 标记时把标记写在句子里，服务端摘掉标记、只记在听标志，文字与语音都不带标记。同 turnId+seq 重试去重。正式回复末条气泡落下后服务端过决策门：没自判调取的，独立判断是否含历史断言，含则唤起慢系统后台核验补条（补条走同一动作带 gateSupplement，gateOutcome 记改口/补细节/没核到，补条不再过门；核验不占界面思考态，用户已发新一轮时过期补条被作废丢弃）。`,
     request: z.object({
       turnId: z.number().int(),
       seq: z.number().int().min(1).max(60).default(1),
       moreComing: z.boolean().default(false),
       segments: z.array(segmentSchema).min(1).max(8),
+      /** 决策门核验任务补的气泡为 true（只有核验任务带，普通回复不带）。 */
+      gateSupplement: z.boolean().optional(),
+      gateOutcome: z.enum(["corrected", "detail", "notFound"]).optional(),
       ...desireSettlementFields,
     }),
     response: z.object({ ok: z.boolean(), seq: z.number(), moreComing: z.boolean(), bubbles: z.number() }),
@@ -1493,13 +1890,40 @@ export const Actions = {
       if (segments.length === 0) throw new Error("segments 里没有句子");
       const [turn] = await db.select().from(schema.turns).where(eq(schema.turns.id, args.turnId)).limit(1);
       if (!turn) throw new Error("这一轮不存在");
+      const existing = parseBubbles(turn.bubbles) ?? [];
+      const target: GateTarget = { kind: "turn", turnId: args.turnId, userText: turn.userText };
+      // 决策门补条迟到：用户已发新一轮（判定已作废或已有更新
+      // 轮次/气泡）就丢弃补条、记 expired 留痕，不串到新一轮
+      // 后面冒充新回复。补条已落过的重试照常替换去重。
+      if (
+        args.gateSupplement &&
+        !existing.some((bubble) => bubble.seq === args.seq && bubble.gate)
+      ) {
+        const check = parseGateChecks(turn.gateChecks).find((c) => c.seq === args.seq - 1);
+        if (check?.outcome === "expired" || (await gateSuperseded(ctx, target, args.seq - 1))) {
+          await updateGateOutcome(ctx, target, args.seq - 1, { outcome: "expired" }).catch(
+            () => {},
+          );
+          if (!existing.at(-1)?.moreComing) await setGateMoreComing(ctx, target, false);
+          return { ok: true, seq: args.seq, moreComing: false, bubbles: existing.length };
+        }
+      }
+      const seq = args.seq;
       const bubbles = mergeBubble(turn.bubbles, turn.segments, {
-        seq: args.seq,
+        seq,
         moreComing: args.moreComing,
         ...(listening ? { listening: true } : {}),
+        ...(args.gateSupplement ? { gate: true } : {}),
         segments,
       });
-      const moreComing = bubbles.at(-1)?.moreComing ?? false;
+      // 决策门：正式回复末条气泡（非短应答、非决策门补条）才
+      // 过门。judge 时行级 moreComing 先暂留 1（gatePending），
+      // 快段照常先播、本轮界面完成，判定与核验后台跑。
+      const plan =
+        !args.moreComing && !listening && !args.gateSupplement
+          ? gatePlan(bubbles, seq, parseGateChecks(turn.gateChecks))
+          : "skip";
+      let moreComing = plan === "judge" ? true : (bubbles.at(-1)?.moreComing ?? false);
       await db
         .update(schema.turns)
         .set({
@@ -1511,11 +1935,27 @@ export const Actions = {
         })
         .where(eq(schema.turns.id, args.turnId));
       // 欲望张力结算只认正式回复的末条气泡：短应答（在听标记）和
-      // 后面还有补条的气泡不记账，一轮一次、重试幂等。
+      // 后面还有补条的气泡不记账，一轮一次、重试幂等。决策门补
+      // 条不重复结算（key 去重，快段末条已记过）。
       if (!args.moreComing && !listening) {
         await settleDesireFromBubble(ctx, args, { kind: "turn", turnId: args.turnId });
       }
-      return { ok: true, seq: args.seq, moreComing, bubbles: bubbles.length };
+      if (args.gateSupplement) {
+        await updateGateOutcome(ctx, target, args.seq - 1, {
+          outcome: "supplemented",
+          supplementSeq: seq,
+          supplementKind: args.gateOutcome ?? "corrected",
+        }).catch(() => {});
+      } else if (plan !== "skip") {
+        moreComing = await runDecisionGate(
+          ctx,
+          target,
+          plan,
+          seq,
+          segments.map((s) => s.text).join(""),
+        );
+      }
+      return { ok: true, seq, moreComing, bubbles: bubbles.length };
     },
   }),
 
@@ -1587,6 +2027,8 @@ export const Actions = {
       ) {
         return { opening: null };
       }
+      // 新开场生成：此前在途的决策门核验过期作废，不串到开场后面。
+      await expirePendingGateChecks(ctx).catch(() => {});
       const [row] = await db
         .insert(schema.openings)
         .values({
@@ -1652,12 +2094,15 @@ export const Actions = {
   }),
 
   saveOpening: defineAction({
-    description: `Muse 的 agent 用这个动作送回${character.name}这次进入时先说的开场，多条气泡协议同 saveReply：每条带 openingId 与 seq，后面还有补条时 moreComing 为 true、末条为 false；segments 是一句一个 { emotion, text }，emotion 取 ${EMOTIONS.join("、")} 之一，text 为简体中文。`,
+    description: `Muse 的 agent 用这个动作送回${character.name}这次进入时先说的开场，多条气泡协议同 saveReply：每条带 openingId 与 seq，后面还有补条时 moreComing 为 true、末条为 false；segments 是一句一个 { emotion, text }，emotion 取 ${EMOTIONS.join("、")} 之一，text 为简体中文。开场末条气泡同样过决策门：没自判调取的，独立判断是否含历史断言，含则唤起慢系统后台核验补条（补条带 gateSupplement，不再过门；核验不占界面思考态，用户已开口时过期补条被作废丢弃）。`,
     request: z.object({
       openingId: z.number().int(),
       seq: z.number().int().min(1).max(6).default(1),
       moreComing: z.boolean().default(false),
       segments: z.array(segmentSchema).min(1).max(8),
+      /** 决策门核验任务补的气泡为 true（只有核验任务带，普通开场不带）。 */
+      gateSupplement: z.boolean().optional(),
+      gateOutcome: z.enum(["corrected", "detail", "notFound"]).optional(),
       ...desireSettlementFields,
     }),
     response: z.object({ ok: z.boolean(), seq: z.number(), moreComing: z.boolean(), bubbles: z.number() }),
@@ -1672,13 +2117,39 @@ export const Actions = {
         .where(eq(schema.openings.id, args.openingId))
         .limit(1);
       if (!opening) throw new Error("这次开场不存在");
+      const existing = parseBubbles(opening.bubbles) ?? [];
+      const target: GateTarget = { kind: "opening", openingId: args.openingId, userText: "" };
+      // 开场决策门补条迟到同 saveReply：用户已开口就丢弃、记
+      // expired，不串到新一轮后面；已落过的重试照常去重。
+      if (
+        args.gateSupplement &&
+        !existing.some((bubble) => bubble.seq === args.seq && bubble.gate)
+      ) {
+        const check = parseGateChecks(opening.gateChecks).find((c) => c.seq === args.seq - 1);
+        if (check?.outcome === "expired" || (await gateSuperseded(ctx, target, args.seq - 1))) {
+          await updateGateOutcome(ctx, target, args.seq - 1, { outcome: "expired" }).catch(
+            () => {},
+          );
+          if (!existing.at(-1)?.moreComing) await setGateMoreComing(ctx, target, false);
+          return { ok: true, seq: args.seq, moreComing: false, bubbles: existing.length };
+        }
+      }
+      const seq = args.seq;
       const bubbles = mergeBubble(opening.bubbles, opening.segments, {
-        seq: args.seq,
+        seq,
         moreComing: args.moreComing,
+        ...(args.gateSupplement ? { gate: true } : {}),
         segments,
       });
       const flat = bubbles.flatMap((b) => b.segments);
-      const moreComing = bubbles.at(-1)?.moreComing ?? false;
+      // 决策门同 saveReply：开场末条气泡没自判调取就独立判断，
+      // judge 时行级 moreComing 暂留 1（gatePending），判定与
+      // 核验后台跑、不占思考态。
+      const plan =
+        !args.moreComing && !args.gateSupplement
+          ? gatePlan(bubbles, seq, parseGateChecks(opening.gateChecks))
+          : "skip";
+      let moreComing = plan === "judge" ? true : (bubbles.at(-1)?.moreComing ?? false);
       const repliedAt = new Date();
       await db
         .update(schema.openings)
@@ -1718,10 +2189,68 @@ export const Actions = {
           },
         });
       // 欲望张力结算只认开场的末条气泡，一次开场一次、重试幂等。
+      // 决策门补条不重复结算（key 去重）。
       if (!args.moreComing) {
         await settleDesireFromBubble(ctx, args, { kind: "opening", openingId: args.openingId });
       }
-      return { ok: true, seq: args.seq, moreComing, bubbles: bubbles.length };
+      if (args.gateSupplement) {
+        await updateGateOutcome(ctx, target, args.seq - 1, {
+          outcome: "supplemented",
+          supplementSeq: seq,
+          supplementKind: args.gateOutcome ?? "corrected",
+        }).catch(() => {});
+      } else if (plan !== "skip") {
+        moreComing = await runDecisionGate(
+          ctx,
+          target,
+          plan,
+          seq,
+          segments.map((s) => s.text).join(""),
+        );
+      }
+      return { ok: true, seq, moreComing, bubbles: bubbles.length };
+    },
+  }),
+
+  finishGateCheck: defineAction({
+    description: `决策门核验任务的收尾动作：核完${character.name}刚出口那段话里的历史断言后调用，turnId（回复）与 openingId（开场）二选一，seq 是被核的那条气泡编号，outcome 记核验结果——confirmed 核对无误不补条，notFound 没核到也不补条，supplemented 已补条（补条本身走 saveReply/saveOpening 带 gateSupplement）。核验是后台事、界面不显示等待；用户已发新一轮作废的记录不被收尾复活。普通回复不要调用这个动作。`,
+    request: z.object({
+      turnId: z.number().int().optional(),
+      openingId: z.number().int().optional(),
+      seq: z.number().int().min(1).max(60),
+      outcome: z.enum(["confirmed", "notFound", "supplemented"]),
+    }),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx, args) {
+      if ((args.turnId === undefined) === (args.openingId === undefined)) {
+        throw new Error("turnId 与 openingId 二选一");
+      }
+      const target: GateTarget =
+        args.turnId !== undefined
+          ? { kind: "turn", turnId: args.turnId, userText: "" }
+          : { kind: "opening", openingId: args.openingId as number, userText: "" };
+      const recorded = await updateGateOutcome(ctx, target, args.seq, { outcome: args.outcome });
+      // 清行级等待标志：末条气泡本身还标着后面有补条（更新的
+      // 自判补条在途）时不清，免得截断那条通路的等待。
+      const db = ctx.db<typeof schema>();
+      let bubbles: Bubble[] = [];
+      if (target.kind === "turn") {
+        const [row] = await db
+          .select({ bubbles: schema.turns.bubbles })
+          .from(schema.turns)
+          .where(eq(schema.turns.id, target.turnId))
+          .limit(1);
+        bubbles = parseBubbles(row?.bubbles ?? null) ?? [];
+      } else {
+        const [row] = await db
+          .select({ bubbles: schema.openings.bubbles })
+          .from(schema.openings)
+          .where(eq(schema.openings.id, target.openingId))
+          .limit(1);
+        bubbles = parseBubbles(row?.bubbles ?? null) ?? [];
+      }
+      if (!bubbles.at(-1)?.moreComing) await setGateMoreComing(ctx, target, false);
+      return { ok: recorded };
     },
   }),
 

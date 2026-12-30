@@ -51,11 +51,13 @@ export const copy: ClientCopy = {
         label: "自我调节强度",
         short: "自我调节",
         meaning: "标准、恐惧、原则与理性判断合起来的抑制力。",
+        comparison: "渴望超过自我调节：压不住了，她会主动发起，但仍清醒拿捏分寸。",
       },
       threshold: {
         label: "忍耐极限",
         short: "忍耐极限",
         meaning: "这一周期她能忍到哪，失控的临界，每周期随机。",
+        comparison: "渴望涨到忍耐极限：张力超过这一周期能承受的总量，可能失控。",
       },
       afterglow: {
         label: "余韵程度",
@@ -63,10 +65,6 @@ export const copy: ClientCopy = {
         meaning: "被彻底满足后的残留，慵懒、不急着再要，随时间退去。",
       },
     },
-    comparisonLines: [
-      "渴望超过自我调节：压不住了，她会主动发起，但仍清醒拿捏分寸。",
-      "渴望涨到忍耐极限：张力超过这一周期能承受的总量，可能失控。",
-    ],
     editLabel: "调整状态",
     saveLabel: "保存调整",
     cancelLabel: "取消",

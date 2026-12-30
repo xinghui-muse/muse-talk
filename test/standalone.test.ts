@@ -61,6 +61,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { drizzle } from "drizzle-orm/sqlite-proxy";
 import { Actions } from "../server/src/actions";
+import { gateJudgmentPrompt } from "../server/src/talk";
 import { renderEpisodeIndex, residentHistory } from "../server/src/episodes";
 import * as schema from "../server/src/schema";
 
@@ -88,7 +89,15 @@ function openingArgs(at = new Date()) {
 
 type Dispatch = { prompt: string; expectsAction: string };
 
-function makeSpace(opts?: { failSpawn?: boolean }) {
+function makeSpace(opts?: {
+  failSpawn?: boolean;
+  /** 决策门判定 mock 的返回；缺省判无历史断言。 */
+  gateJudgment?: { hasHistoricalAssertion: boolean; assertions: string[] };
+  /** 决策门判定 mock 抛错（模拟判定调用失败）。 */
+  gateError?: boolean;
+  /** 决策门判定 mock 先等这个 promise（模拟判定在飞）。 */
+  gateHold?: Promise<void>;
+}) {
   const sqlite = new DatabaseSync(":memory:");
   for (const file of readdirSync(join(repoRoot, "drizzle"))
     .filter((f) => f.endsWith(".sql"))
@@ -125,10 +134,19 @@ function makeSpace(opts?: { failSpawn?: boolean }) {
     { schema },
   );
   const dispatches: Dispatch[] = [];
+  const gatePrompts: string[] = [];
   const ctx: any = {
     db: () => db,
     viewer: { isOwner: true },
     invalidateQueries: () => {},
+    inference: {
+      complete: async (prompt: string) => {
+        gatePrompts.push(prompt);
+        if (opts?.gateHold) await opts.gateHold;
+        if (opts?.gateError) throw new Error("inference unavailable");
+        return opts?.gateJudgment ?? { hasHistoricalAssertion: false, assertions: [] };
+      },
+    },
     agent: {
       spawnTask: async (prompt: string, spawnOpts: { expectsAction: string }) => {
         dispatches.push({ prompt, expectsAction: spawnOpts.expectsAction });
@@ -185,7 +203,13 @@ function makeSpace(opts?: { failSpawn?: boolean }) {
       | undefined;
     return row?.value ?? null;
   }
-  return { sqlite, ctx, invoke, dispatches, insertTurn, insertDay, setting };
+  function gateChecks(table: "turns" | "openings", id: number): any[] {
+    const row = sqlite.prepare(`SELECT gate_checks FROM ${table} WHERE id = ?`).get(id) as
+      | { gate_checks: string | null }
+      | undefined;
+    return row?.gate_checks ? JSON.parse(row.gate_checks) : [];
+  }
+  return { sqlite, ctx, invoke, dispatches, gatePrompts, gateChecks, insertTurn, insertDay, setting };
 }
 
 describe("聊天历史概要与索引", () => {
@@ -1021,5 +1045,418 @@ describe("欲望张力查看与编辑", () => {
     state = await cooled.invoke("getDesireState", {});
     assert.ok(state.desire >= 10 && state.desire <= 25, "删条目回退到满足后残值");
     assert.ok(state.cooldownUntil, "冷却期状态随快照回退保留");
+  });
+});
+
+// ---- 决策门（docs/DUAL-SYSTEM-CHAT.md 验收）----
+// 快段没自判调取就落下时，同一个 LLM 独立判断是否含历史断言，
+// 含则唤起现有慢系统调取+补条通路。判定用 mock inference，核验
+// 任务用假 agent 派发记录，补条/收尾直接调动作模拟核验 agent。
+describe("决策门", () => {
+  test("快段含历史断言且未自判调取：触发核验，对不上补条明说改口，补条不过门", async () => {
+    const space = makeSpace({
+      gateJudgment: {
+        hasHistoricalAssertion: true,
+        assertions: ["上周三定的是蓝色方案"],
+      },
+    });
+    const turnId = space.insertTurn(new Date(), "方案定了吗", "嗯");
+    const saved = await space.invoke("saveReply", {
+      turnId,
+      seq: 1,
+      moreComing: false,
+      segments: [{ emotion: "neutral", text: "上周三定的就是蓝色方案，我记得很清楚。" }],
+    });
+    assert.equal(saved.moreComing, true, "核验在后台跑，行级标志暂留");
+    const pending = (await space.invoke("getTurn", { turnId })).turn;
+    assert.equal(pending.gatePending, true, "决策门后台在途，界面不显示思考");
+    assert.equal(pending.bubbles[0].moreComing, false, "快段本身已说完，本轮界面完成");
+    assert.equal(space.gatePrompts.length, 1, "决策门判了一次");
+    assert.match(space.gatePrompts[0], /上周三定的就是蓝色方案/, "判的是已出口的快段");
+    assert.match(space.gatePrompts[0], /只有明确的事实断言才判含断言/, "保守档：明确硬事实才触发");
+    const verify = space.dispatches.filter((d) => d.expectsAction === "finishGateCheck");
+    assert.equal(verify.length, 1, "唤起慢系统核验");
+    assert.match(verify[0].prompt, /上周三定的是蓝色方案/, "核验提示带断言要点");
+    assert.match(verify[0].prompt, /fetchBackground/, "走现有调取通路");
+    let checks = space.gateChecks("turns", turnId);
+    assert.equal(checks[0].trigger, "gate");
+    assert.equal(checks[0].outcome, "pending");
+    assert.equal(checks[0].strictness, "conservative", "判定记录带部署档位");
+
+    // 核验 agent 调取后发现对不上：补条走同一 saveReply 通路。
+    await space.invoke("saveReply", {
+      turnId,
+      seq: 2,
+      moreComing: false,
+      gateSupplement: true,
+      gateOutcome: "corrected",
+      segments: [{ emotion: "troubled", text: "等等，我刚核了原文——定的是青色方案，刚才那句我说错了。" }],
+    });
+    await space.invoke("finishGateCheck", { turnId, seq: 1, outcome: "supplemented" });
+    const { turn } = await space.invoke("getTurn", { turnId });
+    assert.equal(turn.moreComing, false);
+    assert.equal(turn.gatePending, false, "补条追加后后台线结束");
+    assert.equal(turn.bubbles.length, 2);
+    assert.equal(turn.bubbles[1].seq, 2, "补条作为新气泡自然追加");
+    assert.equal(turn.bubbles[1].gate, true, "补条带 gate 标记");
+    assert.match(turn.bubbles[1].segments[0].text, /我说错了/, "补条明说改口");
+    checks = space.gateChecks("turns", turnId);
+    assert.equal(checks[0].outcome, "supplemented");
+    assert.equal(checks[0].supplementKind, "corrected");
+    assert.equal(space.gatePrompts.length, 1, "补条本身不过决策门，无递归");
+    assert.equal(
+      space.dispatches.filter((d) => d.expectsAction === "finishGateCheck").length,
+      1,
+      "补条不再唤起核验",
+    );
+  });
+
+  test("纯闲聊不触发：判无断言，不唤起核验，不留等待", async () => {
+    const space = makeSpace();
+    const turnId = space.insertTurn(new Date(), "今天好累", "嗯");
+    const saved = await space.invoke("saveReply", {
+      turnId,
+      seq: 1,
+      moreComing: false,
+      segments: [{ emotion: "shy", text: "累就早点歇着，别硬撑。" }],
+    });
+    assert.equal(saved.moreComing, false);
+    assert.equal(space.dispatches.length, 0);
+    const checks = space.gateChecks("turns", turnId);
+    assert.equal(checks[0].trigger, "none");
+    assert.equal(checks[0].outcome, "none");
+  });
+
+  test("推断调侃不算历史断言：纯推断不触发，判定提示明说不列", async () => {
+    const space = makeSpace();
+    const turnId = space.insertTurn(new Date(), "你生日是哪天来着", "嗯");
+    const saved = await space.invoke("saveReply", {
+      turnId,
+      seq: 1,
+      moreComing: false,
+      segments: [
+        { emotion: "angry", text: "哼，你是不是想我了？怕明年又忘我生日是不是。" },
+      ],
+    });
+    assert.equal(saved.moreComing, false, "纯推断调侃不留等待");
+    assert.equal(space.dispatches.length, 0, "不唤起核验");
+    assert.match(space.gatePrompts[0], /推断与调侃/, "判定提示把推断排除在断言外");
+    assert.match(space.gatePrompts[0], /又忘/, "判定提示点名「又忘」式推断");
+    assert.match(space.gatePrompts[0], /只列事实断言/, "要点只列事实，推断不列");
+    const checks = space.gateChecks("turns", turnId);
+    assert.equal(checks[0].trigger, "none");
+    assert.deepEqual(checks[0].assertions, []);
+  });
+
+  test("事实与推断同句：只核日期，核对无误静默，不补「你没忘」", async () => {
+    const space = makeSpace({
+      gateJudgment: {
+        hasHistoricalAssertion: true,
+        assertions: ["她的生日是12月22日"],
+      },
+    });
+    const turnId = space.insertTurn(new Date(), "你生日是哪天来着", "嗯");
+    await space.invoke("saveReply", {
+      turnId,
+      seq: 1,
+      moreComing: false,
+      segments: [
+        {
+          emotion: "angry",
+          text: "12月22日。才过去八天你现在才问，是想补记在心里，还是怕明年又忘？",
+        },
+      ],
+    });
+    const verify = space.dispatches.filter((d) => d.expectsAction === "finishGateCheck");
+    assert.equal(verify.length, 1, "日期是事实断言，照常触发核验");
+    assert.match(verify[0].prompt, /她的生日是12月22日/, "核验要点只有日期");
+    assert.doesNotMatch(verify[0].prompt, /- .*又忘/, "推断不进核验要点");
+    assert.match(verify[0].prompt, /不补「你没忘」/, "核验提示明说不替对方下结论");
+    assert.match(verify[0].prompt, /静默收尾/, "核对无误静默，不发「没记反」补条");
+    const checks = space.gateChecks("turns", turnId);
+    assert.deepEqual(checks[0].assertions, ["她的生日是12月22日"], "记录里只有事实断言");
+
+    await space.invoke("finishGateCheck", { turnId, seq: 1, outcome: "confirmed" });
+    const { turn } = await space.invoke("getTurn", { turnId });
+    assert.equal(turn.bubbles.length, 1, "核对无误无补条");
+    assert.equal(turn.moreComing, false);
+  });
+
+  test("含糊怀旧不触发：保守档避免过度触发，拿不准倾向不触发", async () => {
+    const space = makeSpace();
+    const turnId = space.insertTurn(new Date(), "最近怎么样", "嗯");
+    const saved = await space.invoke("saveReply", {
+      turnId,
+      seq: 1,
+      moreComing: false,
+      segments: [
+        { emotion: "neutral", text: "还是老样子，上次那个……算了，不提了。你呢？" },
+      ],
+    });
+    assert.equal(saved.moreComing, false, "含糊怀旧不留等待");
+    assert.equal(space.dispatches.length, 0, "不唤起核验");
+    assert.match(space.gatePrompts[0], /泛泛怀旧/, "判定提示排除泛泛怀旧");
+    assert.match(space.gatePrompts[0], /避免过度触发/, "保守档明说避免过度触发");
+    assert.match(space.gatePrompts[0], /倾向不触发/, "拿不准倾向不触发");
+    const checks = space.gateChecks("turns", turnId);
+    assert.equal(checks[0].trigger, "none");
+    assert.equal(checks[0].strictness, "conservative");
+  });
+
+  test("触发标准部署可配：三档口径不同，补充标准进提示，推断哪档都不算", () => {
+    const base = { name: "她", userText: "", fastText: "上次那个事，你又忘了吧。" };
+    const conservative = gateJudgmentPrompt({
+      ...base,
+      gate: { strictness: "conservative" },
+    });
+    assert.match(conservative, /只有明确的事实断言才判含断言/);
+    assert.match(conservative, /倾向不触发/);
+    const standard = gateJudgmentPrompt({ ...base, gate: { strictness: "standard" } });
+    assert.match(standard, /含蓄但带出具体旧事内容的算/);
+    assert.doesNotMatch(standard, /倾向不触发/);
+    const strict = gateJudgmentPrompt({ ...base, gate: { strictness: "strict" } });
+    assert.match(strict, /含蓄的也算/);
+    assert.match(strict, /按含断言判/);
+    for (const prompt of [conservative, standard, strict]) {
+      assert.match(prompt, /推断与调侃/, "推断调侃哪一档都不算断言");
+      assert.match(prompt, /又忘/);
+    }
+    const custom = gateJudgmentPrompt({
+      ...base,
+      gate: { strictness: "standard", standard: "世界设定里的时间线说法都要核。" },
+    });
+    assert.match(custom, /本场景的补充标准（部署方定）：世界设定里的时间线说法都要核。/);
+    // 不传 gate 时取角色包配置（示例包保守档），与显式保守档一致。
+    assert.equal(gateJudgmentPrompt(base), conservative);
+  });
+
+  test("已自判调取不重复：先 moreComing 再补条，决策门不判", async () => {
+    const space = makeSpace({
+      gateJudgment: { hasHistoricalAssertion: true, assertions: ["不该判到"] },
+    });
+    const turnId = space.insertTurn(new Date(), "方案定了吗", "嗯");
+    await space.invoke("saveReply", {
+      turnId,
+      seq: 1,
+      moreComing: true,
+      segments: [{ emotion: "thinking", text: "方案啊，我想想。" }],
+    });
+    const waiting = (await space.invoke("getTurn", { turnId })).turn;
+    assert.equal(waiting.moreComing, true, "自判补条在途，等待照旧");
+    assert.equal(waiting.gatePending, false, "自判等待不是决策门后台线，思考态不变");
+    assert.equal(waiting.bubbles[0].moreComing, true, "她明确说还有下文");
+    const saved = await space.invoke("saveReply", {
+      turnId,
+      seq: 2,
+      moreComing: false,
+      segments: [{ emotion: "neutral", text: "上周三定的蓝色方案。" }],
+    });
+    assert.equal(saved.moreComing, false);
+    assert.equal(space.gatePrompts.length, 0, "自判已唤起，决策门不重复判");
+    assert.equal(space.dispatches.length, 0);
+    const checks = space.gateChecks("turns", turnId);
+    assert.equal(checks.length, 1);
+    assert.equal(checks[0].trigger, "self");
+    assert.equal(checks[0].outcome, "selfVerified");
+  });
+
+  test("决策门失败静默降级：判定抛错照常回复，不阻塞不报错", async () => {
+    const space = makeSpace({ gateError: true });
+    const turnId = space.insertTurn(new Date(), "方案定了吗", "嗯");
+    const saved = await space.invoke("saveReply", {
+      turnId,
+      seq: 1,
+      moreComing: false,
+      segments: [{ emotion: "neutral", text: "上周三定的蓝色方案。" }],
+    });
+    assert.equal(saved.ok, true);
+    assert.equal(saved.moreComing, false, "不留等待，退回自判版");
+    assert.equal(space.dispatches.length, 0);
+    const checks = space.gateChecks("turns", turnId);
+    assert.equal(checks[0].trigger, "error");
+    assert.equal(checks[0].outcome, "failed");
+  });
+
+  test("核验对得上无事：不发废话补条，收尾清等待", async () => {
+    const space = makeSpace({
+      gateJudgment: { hasHistoricalAssertion: true, assertions: ["上周三定的是蓝色方案"] },
+    });
+    const turnId = space.insertTurn(new Date(), "方案定了吗", "嗯");
+    await space.invoke("saveReply", {
+      turnId,
+      seq: 1,
+      moreComing: false,
+      segments: [{ emotion: "neutral", text: "上周三定的就是蓝色方案。" }],
+    });
+    const finished = await space.invoke("finishGateCheck", {
+      turnId,
+      seq: 1,
+      outcome: "confirmed",
+    });
+    assert.equal(finished.ok, true);
+    const { turn } = await space.invoke("getTurn", { turnId });
+    assert.equal(turn.bubbles.length, 1, "没有废话补条");
+    assert.equal(turn.moreComing, false);
+    assert.equal(space.gateChecks("turns", turnId)[0].outcome, "confirmed");
+  });
+
+  test("短应答不过门，开场含历史断言过门", async () => {
+    const space = makeSpace({
+      gateJudgment: { hasHistoricalAssertion: true, assertions: ["昨天约好今晚聊方案"] },
+    });
+    const turnId = space.insertTurn(utcDay(-1, 20), "我今天去", "嗯");
+    await space.invoke("saveReply", {
+      turnId,
+      seq: 1,
+      moreComing: false,
+      segments: [{ emotion: "neutral", text: "嗯，你说，我在听。<我在听>" }],
+    });
+    assert.equal(space.gatePrompts.length, 0, "短应答不判");
+
+    const openingId = Number(
+      space.sqlite
+        .prepare(
+          "INSERT INTO openings (created_at, local_hour, local_minute, timezone, dispatched) VALUES (?, 20, 0, 'UTC', 1)",
+        )
+        .run(Date.now()).lastInsertRowid,
+    );
+    const saved = await space.invoke("saveOpening", {
+      openingId,
+      seq: 1,
+      moreComing: false,
+      segments: [{ emotion: "neutral", text: "回来了。昨天约好今晚聊方案的，别想赖。" }],
+    });
+    assert.equal(saved.moreComing, true, "开场核验在后台跑");
+    const pendingOpening = (await space.invoke("getOpening", { openingId })).opening;
+    assert.equal(pendingOpening.gatePending, true, "开场决策门不占思考态");
+    assert.equal(pendingOpening.bubbles[0].moreComing, false, "开场快段已说完");
+    assert.equal(space.gatePrompts.length, 1);
+    assert.equal(
+      space.dispatches.filter((d) => d.expectsAction === "finishGateCheck").length,
+      1,
+    );
+    await space.invoke("finishGateCheck", {
+      openingId,
+      seq: 1,
+      outcome: "confirmed",
+    });
+    const { opening: after } = await space.invoke("getOpening", { openingId });
+    assert.equal(after.moreComing, false);
+    assert.equal(after.gatePending, false);
+    assert.equal(space.gateChecks("openings", openingId)[0].outcome, "confirmed");
+  });
+
+  test("核验完成前发新一轮：过期作废，迟到补条丢弃不串轮，记录留痕", async () => {
+    const space = makeSpace({
+      gateJudgment: { hasHistoricalAssertion: true, assertions: ["上周三定的是蓝色方案"] },
+    });
+    const turnId = space.insertTurn(new Date(), "方案定了吗", "嗯");
+    await space.invoke("saveReply", {
+      turnId,
+      seq: 1,
+      moreComing: false,
+      segments: [{ emotion: "neutral", text: "上周三定的就是蓝色方案。" }],
+    });
+    assert.equal((await space.invoke("getTurn", { turnId })).turn.gatePending, true);
+
+    // 输入不锁：用户立刻接着说，新一轮照常派发。
+    const next = await space.invoke("talk", { text: "先不说方案，晚上吃什么" });
+    assert.ok(next.turn.id > turnId, "新一轮已记下");
+    const expiredTurn = (await space.invoke("getTurn", { turnId })).turn;
+    assert.equal(expiredTurn.gatePending, false, "作废后不再后台等待");
+    assert.equal(expiredTurn.moreComing, false);
+    let checks = space.gateChecks("turns", turnId);
+    assert.equal(checks[0].outcome, "expired", "过期作废记进 gate_checks");
+    assert.deepEqual(checks[0].assertions, ["上周三定的是蓝色方案"], "未订正的断言留痕");
+
+    // 核验迟到补条：丢弃，不串到新一轮后面。
+    await space.invoke("saveReply", {
+      turnId,
+      seq: 2,
+      moreComing: false,
+      gateSupplement: true,
+      gateOutcome: "corrected",
+      segments: [{ emotion: "troubled", text: "等等，定的是青色方案。" }],
+    });
+    await space.invoke("finishGateCheck", { turnId, seq: 1, outcome: "supplemented" });
+    const after = (await space.invoke("getTurn", { turnId })).turn;
+    assert.equal(after.bubbles.length, 1, "过期补条不落库、不追加");
+    checks = space.gateChecks("turns", turnId);
+    assert.equal(checks[0].outcome, "expired", "迟到收尾不复活作废记录");
+  });
+
+  test("判定还在飞时发新一轮：判定回来记 expired，不唤起核验", async () => {
+    let release!: () => void;
+    const hold = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const space = makeSpace({
+      gateJudgment: { hasHistoricalAssertion: true, assertions: ["上周三定的是蓝色方案"] },
+      gateHold: hold,
+    });
+    const turnId = space.insertTurn(new Date(), "方案定了吗", "嗯");
+    const saving = space.invoke("saveReply", {
+      turnId,
+      seq: 1,
+      moreComing: false,
+      segments: [{ emotion: "neutral", text: "上周三定的就是蓝色方案。" }],
+    });
+    // 等判定调用真的在飞（快段已落、判定未回）。
+    for (let i = 0; i < 100 && space.gatePrompts.length === 0; i++)
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    assert.equal(space.gatePrompts.length, 1, "判定在飞");
+    assert.equal((await space.invoke("getTurn", { turnId })).turn.gatePending, true);
+
+    await space.invoke("talk", { text: "换个话题" });
+    release();
+    const saved = await saving;
+    assert.equal(saved.moreComing, false, "作废后不留后台等待");
+    assert.equal(
+      space.dispatches.filter((d) => d.expectsAction === "finishGateCheck").length,
+      0,
+      "判定回来不唤起核验",
+    );
+    const checks = space.gateChecks("turns", turnId);
+    assert.equal(checks[0].outcome, "expired");
+    assert.deepEqual(checks[0].assertions, ["上周三定的是蓝色方案"], "断言要点补进留痕");
+  });
+
+  test("开场核验未完用户开口：过期补条丢弃，镜像轮不串", async () => {
+    const space = makeSpace({
+      gateJudgment: { hasHistoricalAssertion: true, assertions: ["昨天约好今晚聊方案"] },
+    });
+    const openingId = Number(
+      space.sqlite
+        .prepare(
+          "INSERT INTO openings (created_at, local_hour, local_minute, timezone, dispatched) VALUES (?, 20, 0, 'UTC', 1)",
+        )
+        .run(Date.now()).lastInsertRowid,
+    );
+    await space.invoke("saveOpening", {
+      openingId,
+      seq: 1,
+      moreComing: false,
+      segments: [{ emotion: "neutral", text: "回来了。昨天约好今晚聊方案的，别想赖。" }],
+    });
+    assert.equal((await space.invoke("getOpening", { openingId })).opening.gatePending, true);
+
+    await space.invoke("talk", { text: "方案明天再说，先聊别的" });
+    assert.equal(space.gateChecks("openings", openingId)[0].outcome, "expired");
+
+    await space.invoke("saveOpening", {
+      openingId,
+      seq: 2,
+      moreComing: false,
+      gateSupplement: true,
+      gateOutcome: "corrected",
+      segments: [{ emotion: "troubled", text: "等等，约的是明晚。" }],
+    });
+    const { opening } = await space.invoke("getOpening", { openingId });
+    assert.equal(opening.bubbles.length, 1, "过期开场补条丢弃");
+    assert.equal(opening.gatePending, false);
+    const state = await space.invoke("getState", {});
+    const mirror = state.turns.find((t: any) => t.openingId === openingId);
+    assert.equal(mirror.bubbles.length, 1, "镜像轮不串补条");
+    assert.equal(mirror.gatePending, false);
   });
 });

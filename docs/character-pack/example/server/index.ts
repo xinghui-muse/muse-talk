@@ -21,4 +21,11 @@ export const qinghePack: ServerCharacterPack = {
   // voice，见 docs/character-pack/GUIDE.md）；不想出声填 null，
   // 页面只有按钮音效，声音开关照样在。
   voice: { id: "avocado_v2:Lily", language: "zh" },
+  // 决策门触发标准（部署可配，见 pack.ts GateConfig）：陪聊场景
+  // 用保守档——只有明确的历史事实断言才触发核验，避免过度触发
+  // 打扰聊天，拿不准倾向不触发；推断调侃、态度语气不算历史
+  // 断言。讨论/研究类可改 "standard" 或 "strict" 放宽；剧情类
+  // 按世界设定在 standard 里补一段定性标准。不填 gate 也按
+  // 保守档。
+  gate: { strictness: "conservative" },
 };

@@ -1316,6 +1316,9 @@ function DesireStateSection({ refreshKey }: { refreshKey: number }) {
                   </div>
                 )}
                 <p className="desire-meaning">{copy.attrs[attr].meaning}</p>
+                {copy.attrs[attr].comparison && (
+                  <p className="desire-meaning">{copy.attrs[attr].comparison}</p>
+                )}
               </div>
             );
           })}
@@ -1327,11 +1330,6 @@ function DesireStateSection({ refreshKey }: { refreshKey: number }) {
                 : copy.feelingEmpty}
             </p>
           </div>
-          <ul className="desire-lines">
-            {copy.comparisonLines.map((line) => (
-              <li key={line}>{line}</li>
-            ))}
-          </ul>
           {note && (
             <p className="hint" role="status">
               {note}

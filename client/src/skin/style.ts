@@ -313,8 +313,6 @@ export const CSS = pack.themeCss + `
 .desire-feeling { display: grid; gap: 2px; width: 100%; font-size: 14px; }
 .desire-feeling span { color: var(--muted); font-size: 12px; font-weight: 700; letter-spacing: 0.04em; }
 .desire-feeling p { color: var(--text); font-size: 14px; line-height: 1.6; overflow-wrap: anywhere; }
-.desire-lines { display: grid; gap: 2px; width: 100%; margin: 0; padding: 0; list-style: none; }
-.desire-lines li { display: block; padding: 0; border-bottom: 0; color: var(--muted); font-size: 12px; line-height: 1.55; }
 .segments { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; width: 100%; padding: 4px; border-radius: 14px; background: var(--fill); }
 .segments button { min-height: 38px; border-radius: 10px; font-size: 14px; transition: background 0.2s; }
 .segments button[aria-pressed="true"] { background: var(--accent); color: var(--on-accent); font-weight: 700; }

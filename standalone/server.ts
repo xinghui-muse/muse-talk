@@ -21,8 +21,8 @@ import { Actions } from "../server/src/actions";
 import { privilegedHandlers } from "../server/src/privileged";
 import * as schema from "../server/src/schema";
 import { spawnTask } from "./agent";
-import { llmConfigured } from "./llm";
-import type { Ctx } from "./space-sdk/index";
+import { chatComplete, llmConfigured } from "./llm";
+import { z, type Ctx } from "./space-sdk/index";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 // Node 不自动读 .env（Bun 会），这里显式加载仓库根的 .env。
@@ -128,6 +128,27 @@ const ctx: Ctx = {
         console.error(`[agent] ${opts.expectsAction} 失败：`, err),
       );
       return Promise.resolve({ ok: true });
+    },
+  },
+  // 决策门判定：与聊天同一个 LLM（同一份 LLM_* 配置，不另配
+  // 模型）。schema 转 JSON Schema 作输出契约，模型只回 JSON，
+  // 解析后按 schema 校验再返回；没配 key 时 chatComplete 照实
+  // 抛错，动作层静默降级回自判版。
+  inference: {
+    async complete(prompt, options) {
+      const jsonSchema = JSON.stringify(z.toJSONSchema(options.schema));
+      const message = await chatComplete(
+        [
+          ...(options.system ? [{ role: "system" as const, content: options.system }] : []),
+          {
+            role: "user" as const,
+            content: `${prompt}\n\n只输出一个 JSON 对象，不要代码围栏、不要解释，形状符合这个 JSON Schema：\n${jsonSchema}`,
+          },
+        ],
+        { timeoutMs: (options.timeout_secs ?? 60) * 1000 },
+      );
+      const text = (message.content ?? "").trim().replace(/^```(?:json)?\s*|\s*```$/g, "");
+      return options.schema.parse(JSON.parse(text));
     },
   },
   // 语音缓存的二进制存储：文件落在 data/blobs/<key>，页面经

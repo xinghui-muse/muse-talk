@@ -26,15 +26,25 @@
 // 句：「如果用户的句子不全，可能话还没说完。如果你认为他
 // 还没说完想继续听，可以简短应答并带<我在听>标记。」说完
 // 没有、要不要继续听由她自己判断，不替她做决定。带标记的是
-// 短应答（现生成、带语音、进聊天记录），用户气泡行不移除；
-// 正式回复不带标记，响应播完清掉它接住的那几行，没被接住
-// 的留着。标记不显示在文字里（服务端落存时摘掉）。短应答播
+// 短应答（现生成、带语音、进聊天记录），正式回复不带标记；
+// 哪种响应到了都立刻清掉它接住的那几行用户气泡——回复到
+// 了就说明话递到了，自己的文字还挂着容易误以为没发出去又
+// 重发；还没被接住的积压行留着。标记不显示在文字里（服务
+// 端落存时摘掉）。短应答播
 // 完没有新输入（也没在打字），发「用户停下来了」给她正式
 // 回复。合并重发提示写明已说出口的承接不重复、改口以最新
 // 为准。一轮连说共用一条记录：用户段落累积、短应答与正式
 // 回复接着编号。这一轮的状态存本地，刷新/重进后气泡、积压
 // 和在途的响应都接得上。
 // 名字、代词相关文案与本地存储键取自角色包（client/src/pack.ts）。
+// 决策门判定/核验是后台事，不占界面思考态：快段落下即本轮
+// 完成（状态回「在呢」、气泡无等待三点、输入可用），后台静默
+// 轮询，核验真要补条时补条作为新气泡自然追加、追加前不预告
+// 等待，核对无误全程无感。用户在核验完成前发了新一轮，过期
+// 补条作废、不串轮（服务端记 expired）。快系统自判调取的补条
+// 等待（气泡 moreComing）保持思考态不变——那是她明确说还有
+// 下文。刷新后不因后台核验在途恢复思考态，补条已落正常显示。
+//
 // 逐句呈现与回落平静的节奏与 worldsim-web 聊聊同构，时序常量从
 // 共用移植的 chat/timing 引（边界见 client/src/chat/SYNC.md）。
 //
@@ -63,6 +73,9 @@ export type Turn = {
   /** 多条气泡（seq/moreComing）；旧记录为 null，按单条处理。 */
   bubbles: Bubble[] | null;
   moreComing: boolean;
+  /** 决策门判定/核验在后台跑：不显示思考、不锁输入，后台静默
+   *  轮询补条。自判补条在途时为 false，等待照旧显示。 */
+  gatePending: boolean;
   repliedAt: string | null;
   error: string | null;
 };
@@ -88,6 +101,32 @@ export function bubblesOf(turn: Pick<Turn, "bubbles" | "segments">): Bubble[] {
       .filter((seg) => seg.text.length > 0);
     return { ...bubble, listening, segments: segments.length ? segments : bubble.segments };
   });
+}
+
+/**
+ * 决策门后台判定/核验在途：服务端 gatePending 明说；旧数据没
+ * 这字段时按行级 moreComing 暂留、末条气泡已说完兜底认。
+ */
+type GateRow = {
+  moreComing: boolean;
+  gatePending?: boolean;
+  bubbles: { moreComing: boolean }[] | null;
+  segments: unknown[] | null;
+};
+
+function isGatePending(row: GateRow): boolean {
+  if (row.gatePending !== undefined) return row.gatePending;
+  if (!row.moreComing) return false;
+  if (row.bubbles?.length) return !row.bubbles.at(-1)?.moreComing;
+  return !!row.segments?.length;
+}
+
+/**
+ * 还在等她明确说好的下文（快系统自判调取的补条）：保持思考
+ * 态。决策门后台线不算——快段落下本轮即完成。
+ */
+function awaitingMore(row: GateRow): boolean {
+  return row.moreComing && !isGatePending(row);
 }
 
 /**
@@ -147,8 +186,8 @@ export type WaitingFor = "opening" | "reply" | "replay" | null;
 /** 用户说出口的一段，在一个气泡里逐行累积：active 已说出口
  *  （已派给她、或在她生成期间堆积等合并重发），queued 还没
  *  递到她手里（上次离开时留下的、生成失败等重试的），
- *  leaving 她正式响应完了、正在从气泡里移除。短应答不移除
- *  行，没被正式接住的一直留着。 */
+ *  leaving 她的响应（短应答或正式回复）到了、正在从气泡里
+ *  移除。没被响应接住的行一直留着。 */
 export type UserBubble = {
   id: number;
   text: string;
@@ -187,7 +226,7 @@ export type TalkState = {
   lines: string[];
   /** 正在呈现回复的那一轮。 */
   speakingTurn: number | null;
-  /** 用户连说的话，逐条叠在画面下部，她响应完哪批哪批淡出。 */
+  /** 用户连说的话，逐条叠在画面下部，她的响应到了就淡出接住的那批。 */
   userBubbles: UserBubble[];
   /** 她带标记短应答过、正在听后文（等用户接着说，或输入框
    *  里有正在打的字）。顶栏状态与输入框占位读它。 */
@@ -275,6 +314,9 @@ type Attempt = {
   /** 用户停了朗读/删了这一轮：后面到的只记历史、不再呈现、不再派发。 */
   playbackStopped: boolean;
   failed: boolean;
+  /** 派发时的用户发送计数：之后用户再开口，决策门补条过期作废，
+   *  后台轮询认这个计数变化就停、不再追加补条。 */
+  gateToken: number;
 };
 
 /**
@@ -287,7 +329,7 @@ type Round = {
   turnId: number | null;
   /** 这一轮全部段落（包括已清行的，合并重发要带完整原文）。 */
   lines: RoundLine[];
-  /** 已被正式回复接住并清掉的行数；气泡里只剩后面的行。 */
+  /** 已被她的响应接住并清掉的行数；气泡里只剩后面的行。 */
   clearedCount: number;
   /** 最近一次派发包含到第几行；之后的行是还没派的积压。 */
   dispatchedCount: number;
@@ -331,6 +373,9 @@ type PlayJob = {
   trace?: VoiceTraceContext;
   /** 回复气泡属于哪次派发：播放开始/播完的时机驱动合并重发与清行。 */
   attempt?: Attempt;
+  /** 决策门核验后自然追加的补条：不驱动合并/清行（本轮已完成），
+   *  用户开口照常打断让位。 */
+  gateSupplement?: boolean;
   /** 同一次响应的第二条起，读之前停顿一下。 */
   gapBefore: boolean;
   cancelled: boolean;
@@ -528,6 +573,12 @@ class TalkStore {
   private draftActive = false;
   /** 舞台气泡里现在呈现的是哪一轮的话，删掉那轮时一并清掉。 */
   private shownTurnId: number | null = null;
+  /** 用户发送计数：每发一段递增，决策门后台轮询靠它认过期。 */
+  private sendSeq = 0;
+  /** 正在后台轮询的决策门（turn/opening 键），防重复轮询同一处。 */
+  private gateWatches = new Set<string>();
+  /** 这次开场开始时的发送计数，开场决策门补条过期认它。 */
+  private openingGateToken = 0;
   private playQueue: PlayJob[] = [];
   private playingJob: PlayJob | null = null;
   private playbackRunning = false;
@@ -660,8 +711,10 @@ class TalkStore {
   }
 
   /**
-   * 正式回复播完：它接住的那几行从用户气泡里移除（整泡都接
-   * 住了就整泡淡出），积压的新行原样留着。短应答不走这里。
+   * 她的响应到了：它接住的那几行立刻从用户气泡里移除（整泡
+   * 都接住了就整泡淡出），不等播完——回复到了自己的文字还
+   * 挂着，容易误以为没发出去又重发。积压的新行原样留着。
+   * 清行数随存档落本地，刷新不把已接住的行带回来。
    */
   private clearUserLines(round: Round, upToCount: number) {
     const target = Math.min(upToCount, round.lines.length);
@@ -782,10 +835,16 @@ class TalkStore {
       return;
     }
     // 上次离开时还有没说完的一轮（在途响应、积压、短应答后
-    // 在听）：先接上它，不另开场。
-    if (await this.restoreRound()) return;
+    // 在听）：先接上它，不另开场。决策门还在后台核验的不算
+    // 没说完——刷新不恢复思考态，只静默接着等可能的补条。
+    if (await this.restoreRound()) {
+      const restored = this.state.turns.at(-1);
+      if (restored) this.maybeWatchGateTurn(restored);
+      return;
+    }
     const last = this.state.turns.at(-1);
-    const due = last && last.kind !== "opening" && last.dispatched && (!last.segments || last.moreComing);
+    const due =
+      last && last.kind !== "opening" && last.dispatched && (!last.segments || awaitingMore(last));
     if (due && Date.now() - Date.parse(last.createdAt) < RESUME_WITHIN) {
       // 没有本地存档但服务端有一轮还没回完（换设备、存档丢了）：
       // 按那一轮恢复，用户行逐条回来，响应接着等、接着播。
@@ -824,6 +883,7 @@ class TalkStore {
     this.openingGenerating = true;
     this.openingPlaybackStopped = false;
     this.openingSentAt = Date.now();
+    this.openingGateToken = this.sendSeq;
     this.wake();
     try {
       const { opening } = await api.startOpening(this.localTime());
@@ -846,9 +906,11 @@ class TalkStore {
       this.openingPresentedText = "";
       this.pendingOpeningInterrupt = null;
       this.set({ mood: "waiting", waitingFor: "opening", emotion: "neutral", lines: [], notice: null });
-      // 开场也走多条气泡：逐条轮询到、逐条入播放队列，补条接着
-      // 播；等待态保持到末条（moreComing 为 false）或超时。生成
-      // 期间用户说的话先排队，生成完立刻派回复（朗读可重叠）。
+      // 开场也走多条气泡：逐条轮询到、逐条入播放队列，自判补条
+      // 接着播、等待态保持到末条或超时；决策门后台核验不算等
+      // 待——快段落下开场即完成，补条后台静默轮询、到了自然
+      // 追加。生成期间用户说的话先排队，生成完立刻派回复（朗
+      // 读可重叠）。
       let current = opening;
       const played = new Set<number>();
       let deleted = false;
@@ -883,7 +945,7 @@ class TalkStore {
           }
           deadline = Date.now() + MORE_TIMEOUT;
         }
-        if (bubbles.length && !current.moreComing) break;
+        if (bubbles.length && !awaitingMore(current)) break;
         if (current.error && !bubbles.length) break;
         await sleep(POLL_REPLY);
         if (epoch !== this.epoch) return;
@@ -914,6 +976,16 @@ class TalkStore {
         this.finalizePendingOpeningInterrupt();
         this.maybeDispatchRound();
         this.maybeFinish();
+        // 决策门还在后台核验：静默轮询补条，不占思考态；用户
+        // 已开口（计数变了）轮询自己停、补条过期作废。
+        if (isGatePending(current)) {
+          this.watchGateSupplement({
+            kind: "opening",
+            id: opening.id,
+            knownSeqs: played,
+            token: this.openingGateToken,
+          });
+        }
       } else {
         this.openingFallback();
         this.maybeDispatchRound();
@@ -938,6 +1010,9 @@ class TalkStore {
       return;
     }
     this.showLastBubble(turn);
+    // 刷新时决策门还在后台核验：不恢复思考态，静默接着等补条；
+    // 补条已落则上面全文呈现的正是它。
+    this.maybeWatchGateTurn(turn);
   }
 
   /** 全文直达：最后一号气泡全文直接留在气泡里，表情先停在
@@ -1105,6 +1180,7 @@ class TalkStore {
       interruptedNotes: [],
       playbackStopped: false,
       failed: false,
+      gateToken: this.sendSeq,
     };
   }
 
@@ -1200,9 +1276,12 @@ class TalkStore {
       }
       if (attempt.playbackDone) {
         // 响应离开前已播完：全文留在气泡里，按播完的规则往下走
-        // （短应答发停下来了/合并积压，正式回复清行结束）。被
-        // 打断的不全文呈现——没播的尾巴不能刷新一下就全亮出来，
-        // 只按播完的规则合并派发，打断说明随派发带上。
+        // （短应答发停下来了/合并积压，正式回复清行结束）。它接
+        // 住的行响应到达时本已清掉，这里再清一次兜住旧存档，刷
+        // 新不把已回复过的文字带回来。被打断的不全文呈现——没
+        // 播的尾巴不能刷新一下就全亮出来，只按播完的规则合并派
+        // 发，打断说明随派发带上。
+        this.clearUserLines(round, attempt.includedCount);
         if (attempt.interrupted) {
           this.finalizeInterruptedAttempt(attempt);
           this.set({
@@ -1227,7 +1306,9 @@ class TalkStore {
       if (turn) this.enqueueAttemptBubbles(attempt, turn);
       if (!attempt.generationDone) void this.pollAttempt(attempt, this.epoch, turn);
       else if (attempt.jobsTotal === 0 && turn) {
-        // 生成完但气泡没对上（记录被改过）：按已播完收尾，不卡住。
+        // 生成完但气泡没对上（记录被改过）：按已播完收尾，不卡住；
+        // 响应已到，接住的行照样清掉不带回来。
+        this.clearUserLines(round, attempt.includedCount);
         attempt.playbackDone = true;
         if (turn.segments) this.showLastBubble(turn);
         this.transitionAfterPlayback(attempt);
@@ -1256,13 +1337,15 @@ class TalkStore {
    * 堆积、不发，响应开始播放时合并重发。正式回复播放期间开
    * 口，就打断她让位，累积段落立刻合并派发，不等播完；短应
    * 答播放期间的新段照旧堆积，播完合并。输入不锁，这段进用
-   * 户气泡多行里，正式响应完才移除。触发只认这一段定稿文字
+   * 户气泡多行里，她的响应到了就移除。触发只认这一段定稿文字
    * （语音识别的 final 段或打字发送），识别中的半句不打断，
    * 回声过滤在皮肤层照旧先行。
    */
   send(text: string) {
     const userText = text.trim();
     if (!userText) return;
+    // 用户开口：此前在途的决策门补条过期，后台轮询不再追加。
+    this.sendSeq += 1;
     this.wake();
     let round = this.round;
     if (!round) {
@@ -1315,10 +1398,14 @@ class TalkStore {
   private interruptPlaybackForSend(round: Round): boolean {
     const playing = this.playingJob;
     const playingInterruptible =
-      !!playing && (playing.kind !== "reply" || playing.attempt?.listening === false);
+      !!playing &&
+      (playing.gateSupplement === true ||
+        playing.kind !== "reply" ||
+        playing.attempt?.listening === false);
     if (playing && !playingInterruptible) return false; // 短应答在播，不打断
     const shouldCancel = (job: PlayJob): boolean => {
       if (job === playing) return true;
+      if (job.gateSupplement) return true; // 决策门补条让位，不串新一轮
       if (job.kind !== "reply") return true; // 排队的开场/重播一并让位
       const attempt = job.attempt;
       if (!attempt || attempt.listening !== false) return false; // 短应答留着播
@@ -1336,7 +1423,8 @@ class TalkStore {
     for (const job of targets) {
       job.cancelled = true;
       if (job.attempt) targetAttempts.set(job.attempt.id, job.attempt);
-      if (job.kind === "opening" && job.openingId !== undefined) interruptedOpeningId = job.openingId;
+      if (job.kind === "opening" && job.openingId !== undefined && !job.gateSupplement)
+        interruptedOpeningId = job.openingId;
     }
     // 语音立刻停：当前句与排队的句子信号全部放行，播放循环
     // 靠 job.cancelled 退出，不等播完、也不等字幕停留走完。
@@ -1542,12 +1630,16 @@ class TalkStore {
 
   /**
    * 响应气泡到了就入播放队列（短应答和正式回复一样逐句播、
-   * 带语音），已入队的不重复。返回这次新入队的气泡数。
+   * 带语音），已入队的不重复。回复一到就先清掉它接住的那几
+   * 行用户气泡，不等开始播、更不等播完：话已经递到了，自己
+   * 的文字还挂着容易误触重发。生成期间积压的新行不在这次派
+   * 发的 includedCount 里，原样留着。返回这次新入队的气泡数。
    */
   private enqueueAttemptBubbles(attempt: Attempt, turn: Turn): number {
     const round = attempt.round;
     const bubbles = this.syncAttemptFromTurn(attempt, turn);
     if (!bubbles.length) return 0;
+    this.clearUserLines(round, attempt.includedCount);
     // 已到的气泡全部句子先并行预热合成，轮到时直接出声。
     const seenAt = Date.now();
     sound.warm(bubbles.flatMap((bubble) => bubble.segments.map((seg) => seg.text)));
@@ -1584,9 +1676,11 @@ class TalkStore {
 
   /**
    * 等一次派发的响应生成：气泡逐条轮询到、逐条入播放队列，
-   * 补条接着播；第一条迟迟不来才算失败（行留着，下一段合并
-   * 重试），补条超时就停在已到的气泡上。文字全到那一刻，若
-   * 响应已在播放且有积压，立刻合并重发下一次。
+   * 自判补条接着播；第一条迟迟不来才算失败（行留着，下一段
+   * 合并重试），自判补条超时就停在已到的气泡上。快段落下、
+   * 只剩决策门后台核验时生成即算完成（不占思考态，补条转后
+   * 台静默轮询）。文字全到那一刻，若响应已在播放且有积压，
+   * 立刻合并重发下一次。
    */
   private async pollAttempt(attempt: Attempt, epoch: number, initial?: Turn) {
     const round = attempt.round;
@@ -1597,7 +1691,7 @@ class TalkStore {
         const added = this.enqueueAttemptBubbles(attempt, current);
         if (added > 0) deadline = Date.now() + MORE_TIMEOUT;
         const bubbles = this.attemptBubbles(current, attempt);
-        if (bubbles.length && !current.moreComing) break;
+        if (bubbles.length && !awaitingMore(current)) break;
         if (current.error && !bubbles.length) break;
       }
       await sleep(POLL_REPLY);
@@ -1617,6 +1711,107 @@ class TalkStore {
       return;
     }
     this.onAttemptGenerationDone(attempt);
+    // 决策门还在后台核验：静默轮询补条。用户已开口（计数变
+    // 了）或还有积压待合并时不追加——过期补条服务端作废。
+    if (
+      current &&
+      round.turnId !== null &&
+      isGatePending(current) &&
+      !attempt.interrupted &&
+      !round.generating &&
+      round.lines.length <= round.dispatchedCount
+    ) {
+      this.watchGateSupplement({
+        kind: "turn",
+        id: round.turnId,
+        knownSeqs: new Set(bubblesOf(current).map((bubble) => bubble.seq)),
+        token: attempt.gateToken,
+      });
+    }
+  }
+
+  /**
+   * 刷新/恢复时决策门还在后台核验：静默接着等补条，不恢复思
+   * 考态。还有积压待合并或响应在生成时不看——那条通路会让
+   * 过期补条作废。
+   */
+  private maybeWatchGateTurn(turn: Turn) {
+    if (!isGatePending(turn)) return;
+    if (this.round?.generating) return;
+    if (this.round && this.round.lines.length > this.round.dispatchedCount) return;
+    this.watchGateSupplement({
+      kind: "turn",
+      id: turn.id,
+      knownSeqs: new Set(bubblesOf(turn).map((bubble) => bubble.seq)),
+      token: this.sendSeq,
+      voiceKeyFor: (seq) => voiceKeyOf(turn, seq),
+    });
+  }
+
+  /**
+   * 决策门后台轮询：不显示思考、不锁输入，静默查补条。补条到
+   * 了作为新气泡自然追加播放（追加前不预告等待）；核对无误、
+   * 已作废或超时就无声结束。用户开口（发送计数变化）立刻停，
+   * 过期补条不串到新一轮后面。
+   */
+  private watchGateSupplement(args: {
+    kind: "turn" | "opening";
+    id: number;
+    knownSeqs: Set<number>;
+    token: number;
+    voiceKeyFor?: (seq: number) => string;
+  }) {
+    const key = `${args.kind}:${args.id}`;
+    if (this.gateWatches.has(key) || args.token !== this.sendSeq) return;
+    this.gateWatches.add(key);
+    const epoch = this.epoch;
+    const live = () => epoch === this.epoch && args.token === this.sendSeq;
+    void (async () => {
+      try {
+        const deadline = Date.now() + MORE_TIMEOUT;
+        while (Date.now() < deadline && live()) {
+          await sleep(POLL_REPLY);
+          if (!live()) return;
+          const row =
+            args.kind === "turn"
+              ? ((await api.getTurn({ turnId: args.id }).catch(() => null))?.turn as
+                  | Turn
+                  | null
+                  | undefined)
+              : (await api.getOpening({ openingId: args.id }).catch(() => null))?.opening;
+          if (!live() || !row) return;
+          if (args.kind === "turn") this.putTurn(row as Turn);
+          const supplement = bubblesOf(row as Pick<Turn, "bubbles" | "segments">).find(
+            (bubble) => bubble.gate && !args.knownSeqs.has(bubble.seq),
+          );
+          if (supplement) {
+            this.wake();
+            sound.warm(supplement.segments.map((seg) => seg.text));
+            const voiceKey =
+              args.voiceKeyFor?.(supplement.seq) ??
+              (args.kind === "opening"
+                ? `opening:${args.id}:${supplement.seq}`
+                : `turn:${args.id}:${supplement.seq}`);
+            this.enqueueJob({
+              kind: args.kind === "opening" ? "opening" : "reply",
+              group: args.kind === "opening" ? `opening:${args.id}` : `turn:${args.id}`,
+              segments: supplement.segments,
+              turnId: args.kind === "turn" ? args.id : null,
+              openingId: args.kind === "opening" ? args.id : undefined,
+              voiceKey,
+              trace: { label: voiceKey, replySeenAt: Date.now() },
+              gateSupplement: true,
+              gapBefore: true,
+            });
+            return;
+          }
+          // 核对无误静默收尾、已作废或判定失败：全程无感结束。
+          if (!row.moreComing) return;
+        }
+      } finally {
+        this.gateWatches.delete(key);
+      }
+    })();
   }
 
   /** 响应文字全到了：记下她说出口的话；已在播放且有积压就
@@ -1682,9 +1877,10 @@ class TalkStore {
   }
 
   /**
-   * 一次响应播完往下走：正式回复清掉接住的行，有积压合并
-   * 重发、无积压结束这一轮；短应答行不移除，有积压合并
-   * 重发，无积压发「用户停下来了」（正在打字就先在听等着）。
+   * 一次响应播完往下走：接住的行响应到达时已清掉（这里再清
+   * 一次兜底），正式回复有积压合并重发、无积压结束这一轮；
+   * 短应答有积压合并重发，无积压发「用户停下来了」（正在打
+   * 字就先在听等着）。
    */
   private transitionAfterPlayback(attempt: Attempt) {
     const round = attempt.round;
@@ -1702,7 +1898,7 @@ class TalkStore {
       }
       return;
     }
-    // 短应答：行留着，她在听后文。
+    // 短应答：接住的行已在响应到达时清掉，她在听后文。
     if (!isLatest || round.generating) return;
     if (attempt.kind === "stopped") {
       round.stoppedAttempts += 1;
@@ -1878,6 +2074,7 @@ class TalkStore {
     this.persistedRound = null;
     this.openingGenerating = false;
     this.pendingOpeningInterrupt = null;
+    this.gateWatches.clear();
     this.draftActive = false;
     this.shownTurnId = null;
     try {
@@ -2008,13 +2205,15 @@ class TalkStore {
   private nextWaitingFor(): WaitingFor {
     if (this.round?.generating) return "reply";
     if (this.openingGenerating) return "opening";
-    const next = this.playQueue[0] ?? this.playingJob;
+    // 决策门补条排队/播放不算等待：它自然追加，不显示思考。
+    const next = this.playQueue.find((job) => !job.gateSupplement) ??
+      (this.playingJob?.gateSupplement ? undefined : this.playingJob);
     if (next) return next.kind === "reply" ? "reply" : next.kind;
     return null;
   }
 
   /** 一条气泡播完：这次响应的气泡都播完且生成完了，就是响应
-   *  播完，按短应答/正式回复往下走（清行、合并、停下来了）。 */
+   *  播完，按短应答/正式回复往下走（合并、停下来了）。 */
   private countJobDone(job: PlayJob) {
     const attempt = job.attempt;
     if (!attempt) return;
