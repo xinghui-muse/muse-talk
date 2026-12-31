@@ -1121,7 +1121,9 @@ describe("六属性压力与防御", () => {
     const space = makeSpace();
     await space.invoke("talk", { text: "今天怎么样", ...openingArgs() });
     const reply = space.dispatches.filter((d) => d.expectsAction === "saveReply").at(-1);
-    assert.ok(reply && reply.prompt.includes("压力 20，防御完整度 85"), "六属性进状态段");
+    assert.ok(reply && reply.prompt.includes("压力 20（从容），防御完整度 85（完好）"), "六属性带阶段词进状态段");
+    assert.ok(reply.prompt.includes("报数 量级（单次事件 / 一天总量 / 端点与极端含义）"), "量级表进状态段");
+    assert.ok(reply.prompt.includes("必须现在、不计代价也要立刻行动"), "渴望端点判准在表里");
     assert.ok(
       reply.prompt.includes("防御完整度下降是损伤，不是亲近"),
       "状态段写明信任下放下戒备不降防御",
