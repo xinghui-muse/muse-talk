@@ -62,10 +62,16 @@ export type { Bubble, Emotion, Segment };
 
 export type Turn = {
   id: number;
-  /** turn 是用户说的一轮，opening 是角色先开口的开场（userText 为空）。
-   *  连续对话里一批连说的话是一轮，userText 里一句一行。 */
+  /** turn 是用户说的一轮，opening 是角色先开口的开场，note 是
+   *  他不在时她留的话（后两者 userText 为空）。连续对话里一
+   *  批连说的话是一轮，userText 里一句一行。 */
   kind: string;
   openingId: number | null;
+  /** 留话所属串；普通轮次为 null。 */
+  threadId: number | null;
+  readAt: string | null;
+  closedAt: string | null;
+  noteEmotion: string | null;
   userText: string;
   createdAt: string;
   dispatched: boolean;
@@ -180,6 +186,25 @@ export type ClearScope = {
   shared: boolean;
 };
 
+/**
+ * 还没闭合的留话串（主动留话，docs/PROACTIVE-CHAT.md）：进门
+ * 信件式呈现，一次一条、默认最后一条，小字翻页，表情随翻到
+ * 的条走，点气泡播当前条语音。index 是当前翻到的那条。
+ */
+export type LetterNote = {
+  id: number;
+  createdAt: string;
+  segments: { emotion: string; text: string }[];
+  emotion: string;
+  readAt: string | null;
+};
+
+export type Letter = {
+  threadId: number;
+  notes: LetterNote[];
+  index: number;
+};
+
 export type Mood = "idle" | "waiting" | "speaking";
 
 /** 在等什么：角色先开口的开场、角色对一批话的回复，还是历史重播
@@ -244,6 +269,13 @@ export type TalkState = {
   soundEnabled: boolean;
   /** 语音还在排队或播放（等合成、等首次点按解锁都算），气泡先不渐隐。 */
   voiceActive: boolean;
+  /** 正在信件式呈现的留话串；不在呈现时为 null。呈现后与普通
+   *  气泡同一套停留：表情回落平静、气泡渐隐（全文一次呈现，
+   *  气泡停留略长，Stage 计时），点画面唤回重读，翻页与点播
+   *  语音重置停留。 */
+  letter: Letter | null;
+  /** 比较线读数（getState 带回）：在场档本地检查认它，不发请求。 */
+  desireLine: { desire: number; restraint: number } | null;
 };
 
 const POLL_REPLY = 1_000;
@@ -254,6 +286,8 @@ const VOICE_START_TIMEOUT = 20_000; // 等一句语音真正开始出声的最�
 const RESUME_WITHIN = 3 * 60_000; // 打开页面时还没到的回复，若在这么久内发出就继续等
 const REOPEN_AFTER = 30 * 60_000; // 页面被宿主保活时，离开超过这么久回来，重新问服务端要不要新开场
 const USER_BUBBLE_LEAVE = 520; // 用户气泡淡出（连高度一起收）的时长，样式里同值
+const PRESENCE_CHECK_MS = 2 * 60_000; // 在场档心跳：页面本地每 2 分钟检查一次，不发请求
+const PRESENCE_SILENCE_MS = 10 * 60_000; // 他沉默够久（与服务端复核同一口径）才考虑当面发起
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -386,6 +420,32 @@ type PlayJob = {
 
 const OUTBOX_KEY = pack.storageKeys.outbox;
 const LOG_VIEW_KEY = pack.storageKeys.logView;
+const LETTER_VIEW_KEY = pack.storageKeys.letterView;
+
+/** 留话串翻到哪一条存本地：刷新回来停在原页（串对不上就默认最后一条）。 */
+function loadLetterView(): { threadId: number; noteId: number } | null {
+  try {
+    const raw = localStorage.getItem(LETTER_VIEW_KEY);
+    if (!raw) return null;
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object") return null;
+    const p = parsed as { threadId?: unknown; noteId?: unknown };
+    return typeof p.threadId === "number" && typeof p.noteId === "number"
+      ? { threadId: p.threadId, noteId: p.noteId }
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveLetterView(view: { threadId: number; noteId: number } | null) {
+  try {
+    if (view) localStorage.setItem(LETTER_VIEW_KEY, JSON.stringify(view));
+    else localStorage.removeItem(LETTER_VIEW_KEY);
+  } catch {
+    // 存不了就只在本次页面内保持。
+  }
+}
 
 /**
  * 「聊过的话」面板的界面状态，存本地随走随存：刷新或外壳重载
@@ -585,6 +645,15 @@ class TalkStore {
   private playQueue: PlayJob[] = [];
   private playingJob: PlayJob | null = null;
   private playbackRunning = false;
+  // ----- 主动聊 -----
+  /** getState 带回的未闭合留话串（还没决定呈现时先放这儿）。 */
+  private openLetter: Omit<Letter, "index"> | null = null;
+  /** 面板开着（他在看历史/设置）：在场档不发起，皮肤报进来。 */
+  private panelOpen = false;
+  /** 这段沉默从何时起算（他最后活动或她最后说完）；在场档认它。 */
+  private silenceSince = Date.now();
+  /** 已经为哪段沉默发起过（一段沉默至多一次）。 */
+  private initiatedSilenceAt: number | null = null;
 
   constructor() {
     const persisted = loadPersistedRound();
@@ -619,6 +688,8 @@ class TalkStore {
       greeting: pack.copy.fallbackGreeting,
       soundEnabled: sound.enabled,
       voiceActive: false,
+      letter: null,
+      desireLine: null,
     };
     // 声音状态镜像进 store：顶栏静音键、设置开关、气泡渐隐都读这里。
     sound.subscribe(() => {
@@ -804,6 +875,9 @@ class TalkStore {
     if (this.opened) return;
     this.opened = true;
     this.watchReturn();
+    this.silenceSince = Date.now();
+    // 在场档心跳：本地每 2 分钟检查，闸门全过才调服务端。
+    setInterval(() => this.presenceCheck(), PRESENCE_CHECK_MS);
     // 进入就静默预热语音合成通道（合成一句短音丢弃，不出声）：
     // 第一次真合成不用再付冷启动的等待，和读记录、生成开场
     // 并行走。声音关着时 sound 自己跳过。
@@ -817,6 +891,7 @@ class TalkStore {
       } else if (state.soundEnabled !== sound.enabled) {
         sound.setEnabled(state.soundEnabled, { silent: true });
       }
+      this.openLetter = state.letter;
       this.set({
         loaded: true,
         turns: state.turns as Turn[],
@@ -826,6 +901,7 @@ class TalkStore {
         ...(this.state.olderLoaded ? {} : { hasOlderTurns: state.hasOlderTurns }),
         characterName: state.character.name,
         greeting: state.character.greeting,
+        desireLine: state.desireLine,
       });
     } catch {
       this.set({ mood: "idle", waitingFor: null, emotion: "troubled", notice: "之前的对话没能读出来，刷新一下试试。" });
@@ -889,8 +965,20 @@ class TalkStore {
     this.openingGateToken = this.sendSeq;
     this.wake();
     try {
-      const { opening } = await api.startOpening(this.localTime());
+      const { opening, letter } = await api.startOpening(this.localTime());
       if (epoch !== this.epoch) return;
+      // 未读留话优先：信件式呈现，不生成新开场。他已经开口
+      // 说话了就先接他的话，串随回话在服务端闭合。
+      if (letter) {
+        this.openingGenerating = false;
+        this.openLetter = letter;
+        if (this.round) {
+          this.maybeDispatchRound();
+        } else {
+          this.enterLetter(letter);
+        }
+        return;
+      }
       if (!opening) {
         this.openingGenerating = false;
         this.restoreLastTurn();
@@ -903,6 +991,27 @@ class TalkStore {
         this.maybeDispatchRound();
         return;
       }
+      await this.playOpening(opening, epoch);
+    } catch {
+      if (epoch !== this.epoch) return;
+      this.openingGenerating = false;
+      // 问不到服务端时，手里有未读串就先把信呈现出来。
+      if (this.openLetter && !this.round) this.enterLetter(this.openLetter);
+      else this.openingFallback();
+      this.maybeDispatchRound();
+    }
+  }
+
+  /**
+   * 播放一段她先开口的话（开场或在场主动发起共用）：逐条轮询
+   * 气泡、逐条入播放队列，决策门补条后台静默追加。调用前
+   * openingGenerating 已置位。
+   */
+  private async playOpening(
+    opening: NonNullable<Awaited<ReturnType<typeof api.startOpening>>["opening"]>,
+    epoch: number,
+  ) {
+    try {
       if (!this.playingJob && !this.playQueue.length) sound.clearVoice();
       this.openingId = opening.id;
       this.openingText = "";
@@ -1040,7 +1149,8 @@ class TalkStore {
       notice: null,
     });
     const voiceKey = voiceKeyOf(turn, bubble.seq);
-    if (!sound.hasPlayed(voiceKey)) {
+    // 留话的语音只在点按时播（信件式），重进不自动补播。
+    if (turn.kind !== "note" && !sound.hasPlayed(voiceKey)) {
       sound.enqueue(bubble.segments.map((seg) => seg.text), voiceKey, {
         trace: { label: `${voiceKey}:补播`, replySeenAt: Date.now() },
       });
@@ -1048,18 +1158,180 @@ class TalkStore {
     this.scheduleRest();
   }
 
+  // ----- 主动留话：信件式呈现 -----
+
+  /**
+   * 进门有未读串：气泡全文静置、一次一条、默认最后一条（刷新
+   * 回来停在翻到的页），表情先停在那条留话时的情绪，停留片
+   * 刻与普通气泡一样平滑回落平静、气泡随后渐隐（全文一次呈
+   * 现没有语音领读，气泡停留用重读档，够读完两三句再淡；小
+   * 字行是气泡组件的一部分，随气泡本体一起渐隐、点画面一起
+   * 唤回重读）。语音不
+   * 自动播，点气泡才播当前条，翻页与点播都重置停留。呈现到
+   * 的那条即算读过，报服务端落已读（整串读完随之闭合，呈现
+   * 本身留在画面上直到他开口或离开）。
+   */
+  private enterLetter(letter: Omit<Letter, "index">) {
+    if (!letter.notes.length) return;
+    const saved = loadLetterView();
+    let index = letter.notes.length - 1;
+    // 离开期间又添了新条：默认停在最后一条，不停在旧页。
+    const current = this.state.letter;
+    const grew =
+      current !== null &&
+      current.threadId === letter.threadId &&
+      letter.notes.length > current.notes.length;
+    if (!grew && saved && saved.threadId === letter.threadId) {
+      const at = letter.notes.findIndex((note) => note.id === saved.noteId);
+      if (at >= 0) index = at;
+    }
+    this.wake();
+    sound.clearVoice();
+    this.showLetterNote({ ...letter, index });
+  }
+
+  /** 一条留话停在的表情（末句情绪）；未知值回落平静。 */
+  private letterEmotion(note: LetterNote): Emotion {
+    return (EMOTIONS as readonly string[]).includes(note.emotion)
+      ? (note.emotion as Emotion)
+      : "neutral";
+  }
+
+  private showLetterNote(letter: Letter) {
+    const note = letter.notes[letter.index];
+    if (!note) return;
+    this.shownTurnId = note.id;
+    this.silenceSince = Date.now();
+    this.set({
+      letter,
+      mood: "idle",
+      waitingFor: null,
+      speakingTurn: null,
+      emotion: this.letterEmotion(note),
+      resting: false,
+      rested: false,
+      lines: note.segments.map((seg) => seg.text),
+      notice: null,
+    });
+    saveLetterView({ threadId: letter.threadId, noteId: note.id });
+    // 与普通气泡同一套回落：停留约 2.5 秒表情平滑转平静，
+    // 气泡停留略长再渐隐（Stage 按留话用重读档计时）。
+    this.scheduleRest();
+    if (!note.readAt) {
+      void api
+        .markNoteRead({ turnId: note.id, ...this.localTime() })
+        .then((result) => {
+          // 读完闭合也留着呈现（他还没回话）；回话后服务端不再给串。
+          this.openLetter = result.letter;
+        })
+        .catch(() => {});
+    }
+  }
+
+  /** 小字翻页：前一条/后一条，表情随条切换，翻到哪条读过哪条。 */
+  flipLetter(direction: -1 | 1) {
+    const letter = this.state.letter;
+    if (!letter) return;
+    const index = letter.index + direction;
+    if (index < 0 || index >= letter.notes.length) return;
+    sound.clearVoice();
+    this.showLetterNote({ ...letter, index });
+  }
+
+  /** 点气泡播当前条语音：懒合成＋缓存，沿用现有语音通路。
+   *  点播重置停留：表情先回到这条留话时的情绪，语音播完再
+   *  停留回落平静、气泡重新停满再渐隐（Stage 同步重置）；声
+   *  音关着没语音可播时，停留也照样从点按起重新算。 */
+  playLetterVoice() {
+    const letter = this.state.letter;
+    const note = letter?.notes[letter.index];
+    if (!note) return;
+    this.wake();
+    this.set({ emotion: this.letterEmotion(note) });
+    sound.enqueue(
+      note.segments.map((seg) => seg.text),
+      `note:${note.id}:1`,
+      { trace: { label: `note:${note.id}:1`, replySeenAt: Date.now() } },
+    );
+    // 语音还在排队/播放时计时到点也不回落（scheduleRest 看
+    // voiceActive），播完的通知会重新起算；没语音时这趟就是
+    // 点按后的停留。
+    this.scheduleRest();
+  }
+
+  /** 离开信件呈现（他开口、重播、清空、删光）：小字与存档一并收。 */
+  private exitLetter() {
+    if (!this.state.letter) return;
+    this.set({ letter: null });
+    saveLetterView(null);
+  }
+
+  /** 面板开关报进来：在场档检查认它（他在看面板不发起）。 */
+  notePanelOpen(open: boolean) {
+    this.panelOpen = open;
+    if (!open) this.silenceSince = Date.now();
+  }
+
+  /**
+   * 在场档心跳（本地每 2 分钟，零请求）：他沉默够久、没在输
+   * 入/说话、她没在生成/播放、渴望超过自我调节，闸门全过才
+   * 调服务端 startInitiation（服务端复核比较线、沉默与冷却）。
+   * 一段沉默至多发起一次；发起后冷却在服务端记。
+   */
+  private presenceCheck() {
+    const state = this.state;
+    if (!state.loaded || state.letter || this.panelOpen) return;
+    if (document.visibilityState !== "visible") return;
+    if (state.mood !== "idle" || state.waitingFor !== null || state.voiceActive) return;
+    if (this.round || this.openingGenerating || this.playingJob || this.playQueue.length)
+      return;
+    if (this.draftActive || state.userBubbles.some((b) => b.status !== "leaving")) return;
+    const line = state.desireLine;
+    if (!line || line.desire <= line.restraint) return;
+    if (Date.now() - this.silenceSince < PRESENCE_SILENCE_MS) return;
+    if (this.initiatedSilenceAt === this.silenceSince) return;
+    this.initiatedSilenceAt = this.silenceSince;
+    void this.initiation();
+  }
+
+  /** 当面主动发起：服务端成立就走开场通路逐句播放。 */
+  private async initiation() {
+    if (this.openingGenerating || this.round) return;
+    const epoch = this.epoch;
+    this.openingGenerating = true;
+    this.openingPlaybackStopped = false;
+    this.openingSentAt = Date.now();
+    this.openingGateToken = this.sendSeq;
+    this.wake();
+    try {
+      const { opening } = await api.startInitiation(this.localTime());
+      if (epoch !== this.epoch) return;
+      if (!opening) {
+        this.openingGenerating = false;
+        return;
+      }
+      await this.playOpening(opening, epoch);
+    } catch {
+      if (epoch !== this.epoch) return;
+      this.openingGenerating = false;
+    }
+  }
+
   /** 开场记入历史后把最新记录拉回来，历史面板立刻能看到、能重播。
    *  已翻出的更早页原样留着（与新窗口重叠的轮次面板合并时去重）。 */
   private async refreshTurns() {
     const state = await api.getState({}).catch(() => null);
-    if (state)
+    if (state) {
+      this.openLetter = state.letter;
       this.set({
         turns: state.turns as Turn[],
         adjustments: mergeMarkers(this.state.adjustments, state.adjustments),
         ...(this.state.olderLoaded ? {} : { hasOlderTurns: state.hasOlderTurns }),
         characterName: state.character.name,
         greeting: state.character.greeting,
+        desireLine: state.desireLine,
       });
+    }
   }
 
   /**
@@ -1348,7 +1620,10 @@ class TalkStore {
     const userText = text.trim();
     if (!userText) return;
     // 用户开口：此前在途的决策门补条过期，后台轮询不再追加。
+    // 正在看留话串就离开信件呈现，串随回话在服务端闭合。
     this.sendSeq += 1;
+    this.silenceSince = Date.now();
+    this.exitLetter();
     this.wake();
     let round = this.round;
     if (!round) {
@@ -1511,7 +1786,10 @@ class TalkStore {
    *  来了。皮肤每次按键都报，只记私有字段不触发渲染。 */
   noteTyping(hasDraft: boolean) {
     this.draftActive = hasDraft;
-    if (hasDraft) return;
+    if (hasDraft) {
+      this.silenceSince = Date.now();
+      return;
+    }
     const round = this.round;
     if (round?.pendingStopped && !round.generating && !this.openingGenerating) {
       round.pendingStopped = false;
@@ -1976,6 +2254,7 @@ class TalkStore {
     if (!turn?.segments) return;
     if (this.playingJob || this.playQueue.length || this.round?.generating || this.openingGenerating) return;
     if (this.state.userBubbles.some((b) => b.status !== "leaving")) return;
+    this.exitLetter();
     const bubbles = bubblesOf(turn);
     if (!bubbles.length) return;
     this.wake();
@@ -2086,6 +2365,8 @@ class TalkStore {
       // 存档清不掉也无妨。
     }
     sound.clearVoice();
+    this.openLetter = null;
+    this.exitLetter();
     this.wake();
     this.set({
       mood: "idle",
@@ -2139,6 +2420,23 @@ class TalkStore {
       turns: this.state.turns.filter((t) => t.id !== turnId),
       olderTurns: this.state.olderTurns.filter((t) => t.id !== turnId),
     });
+    // 删的是正在呈现的留话串里的一条：串里移除，停到相邻一条；
+    // 删光了就离开信件呈现、舞台回到安静。
+    const letter = this.state.letter;
+    if (letter && letter.notes.some((note) => note.id === turnId)) {
+      const notes = letter.notes.filter((note) => note.id !== turnId);
+      if (!notes.length) {
+        this.openLetter = null;
+        this.exitLetter();
+        this.shownTurnId = null;
+        this.set({ mood: "idle", waitingFor: null, speakingTurn: null, lines: [] });
+      } else {
+        const index = Math.min(letter.index, notes.length - 1);
+        this.openLetter = { threadId: letter.threadId, notes };
+        this.showLetterNote({ threadId: letter.threadId, notes, index });
+      }
+      return true;
+    }
     const round = this.round;
     if (round && round.turnId === turnId) {
       round.stopped = true;
@@ -2292,6 +2590,8 @@ class TalkStore {
     if (this.playingJob || this.playQueue.length) return;
     if (this.round?.generating || this.openingGenerating) return;
     if (this.round && !this.round.blocked) return;
+    // 她说完了：沉默从这里起算（在场档认它）。
+    this.silenceSince = Date.now();
     if (this.state.mood === "idle" && this.state.waitingFor === null) {
       this.scheduleRest();
       return;
@@ -2397,8 +2697,10 @@ class TalkStore {
    *  逐句切换同一套，只渐变不眨眼，800ms）；气泡全亮停满
    *  5 秒再用 2 秒渐隐，由 Stage 自己计时，不跟表情同刻。
    *  末句本就是平静也走同一套停留与回落，
-   *  气泡渐隐的时刻不因末句表情而变。还有没被接住的话、正在
-   *  生成或朗读时不回落；生成失败留着的话不挡表情回落。 */
+   *  气泡渐隐的时刻不因末句表情而变。留话呈现同此：表情先
+   *  停在留话那一刻，停留后回落，气泡停留略长（Stage 用重
+   *  读档）再渐隐。还有没被接住的话、正在生成或朗读时不回
+   *  落；生成失败留着的话不挡表情回落。 */
   private scheduleRest() {
     if (this.state.mood !== "idle" || this.state.resting || this.state.rested) return;
     if (this.playingJob || this.playQueue.length || this.round?.generating || this.openingGenerating) return;

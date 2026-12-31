@@ -109,6 +109,17 @@ export type ClientCopy = {
   soundOff: string;
   /** 回复一直没到时的提示。 */
   replyTimeout: string;
+  /**
+   * 主动留话信件式呈现的小字（气泡下方唯一控件）：leftAt 是
+   * 「{{time}} 留的话」，before/after 是翻页方向的「前面/后面
+   * 还有{{count}}句」，playLabel 是点气泡听当前条的 aria。
+   */
+  letter: {
+    leftAt: string;
+    before: string;
+    after: string;
+    playLabel: string;
+  };
   /** 从没说过话、开场生成失败时的兜底句（与服务端包一致）。 */
   fallbackGreeting: string;
   /** 小组件还没读到记录时显示的招呼（档案开场白）。 */
@@ -144,6 +155,8 @@ export type ClientCharacterPack = {
     logView: string;
     desireStateView: string;
     composerDraft: string;
+    /** 留话串翻到哪一条，刷新后停在原页。 */
+    letterView: string;
   };
   /** 主屏小组件的底色、字色、头像光圈与裁切位置。 */
   widget: { background: string; color: string; ring: string; cropPosition: string };

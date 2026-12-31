@@ -19,7 +19,8 @@
    调用空间的 `refreshSharedMemory` 动作；Muse 本人按 [`../prompts/distillation.md`](../prompts/distillation.md) 提炼近况，把近况快照经 `syncSharedMemory`、背景文件整份经 `syncBackgroundFile` 送回。背景文件由同步侧拼成单独一份markdown（每节一行 `<!-- section: 标题 -->` 标记加`## 标题`，正文完整原文），并附常驻精简核心与背景目录索引一并送回（双系统聊天：开场与聊天常驻核心加索引，先轻量接话、需要深入再按索引调取原文补一条，见`docs/DUAL-SYSTEM-CHAT.md`）。页面上也能手动触发同一同步。
 4. **回复通道**：开场与回复由 Muse 本人执行任务提示，结果经
    `saveOpening` / `saveReply` 多条气泡送回（seq/moreComing），需要核背景时经只读的 `fetchBackground` 按节/关键词调取，值得记住的事经 `remember` 存下。不需要另外配模型凭据。
-5. **声音与麦克风**：开场和回复逐句朗读，服务端经特权处理
+5. **主动聊心跳（每 30 分钟）**：建一个定时任务，每 30 分钟调用空间的 `proactiveHeartbeat` 动作（不在场档；动作本身是纯代码闸门、零模型调用，只有可能开口时才唤起 Muse 本人一趟，经 `saveProactiveNote` 送回留话或忍住）。在场档由页面本地每 2 分钟检查，不用接线。机制与常量见 [`PROACTIVE-CHAT.md`](PROACTIVE-CHAT.md)。
+6. **声音与麦克风**：开场和回复逐句朗读，服务端经特权处理
    （`server/src/privileged.ts`）调本机语音合成并缓存，音色在角色包 `voice` 里定；女声建议用 Mellow Saxophone。声音可开可关、记住上次选择，不用另外接线。麦克风语音输入用浏览器自带的语音识别切段转写、走连续对话，也不用接线；识别在浏览器厂商的云端做，浏览器不支持时不显示麦克风按钮。
 
 ## 同步节奏说明

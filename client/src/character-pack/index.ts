@@ -66,6 +66,7 @@ export const qingheClientPack: ClientCharacterPack = {
     logView: "qinghe:log-view",
     desireStateView: "qinghe:desire-state-view",
     composerDraft: "qinghe:composer-draft",
+    letterView: "qinghe:letter-view",
   },
   widget: {
     background: "linear-gradient(160deg, #2e4a38, #16241a)",

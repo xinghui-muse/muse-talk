@@ -3,12 +3,12 @@
 // 切换靠 .scene-day / .scene-evening 的 token。人物是半身近景全屏
 // 铺底，她的气泡顶边固定在下巴下方、从上向下展开，尾巴始终
 // 贴近她；逐句累积的呈现与 worldsim 聊聊同源，展开方向是
-// 本空间自己的（2026-12-28 定，见 chat/SYNC.md）。
+// 本空间自己的（2026-12-28 用户定，见 chat/SYNC.md）。
 import { EXPRESSION_FADE } from "../chat/timing";
 import { pack } from "../pack";
 
 /** 气泡渐隐时长：说完全亮停留 5 秒（Stage 的 FADE_HOLD）
- *  后，用 2 秒慢慢退场（2026-12-28 定）。 */
+ *  后，用 2 秒慢慢退场（2026-12-28 用户定）。 */
 const BUBBLE_FADE = 2_000;
 
 export const CSS = pack.themeCss + `
@@ -151,6 +151,20 @@ export const CSS = pack.themeCss + `
    min-height 只是等角色开口时的占位），长高由 Stage 里的同步
    动画平滑过渡；超长时槽高封顶、泡内滚动，长高与滚动同一
    动画推进，溢出那一刻不抖。 */
+/* 气泡组件本体：泡体加可选的小字行（留话时间·上一条/下一
+   条，普通聊天气泡不显示这一行）。渐隐与唤回都落在组件本
+   体上，泡体与小字同一节奏一起淡、一起回来。 */
+.bubble-unit {
+  display: flex; flex-direction: column; gap: 8px; width: 100%; min-height: 0;
+  /* 回来得快：新一轮说话或点回来时 0.35s 亮起；退场是
+     说完停留后 2 秒渐隐（见 .faded）。 */
+  transition: opacity 0.35s ease;
+}
+/* 聊天完成、气泡全亮停留后开始渐隐，2 秒慢慢退场（表情先
+   转平静，气泡多留一会儿；留话停留更久，Stage 计时），画
+   面只剩角色；点舞台可唤回（Stage 里）。渐隐后不挡舞台的
+   点击，文字仍在 DOM 里。 */
+.bubble-unit.faded { opacity: 0; pointer-events: none; transition-duration: ${BUBBLE_FADE}ms; }
 .bubble {
   /* 泡体本身只管排版：玻璃、边线、阴影都在下面两层上，跟着
      泡体+尖尾巴的同一条轮廓走（轮廓按实际尺寸现算，见
@@ -158,15 +172,7 @@ export const CSS = pack.themeCss + `
      p 自己滚动裁切。 */
   position: relative; display: flex; flex-direction: column; justify-content: flex-start; width: 100%; min-height: 52px; max-height: 100%;
   padding: 13px 19px; color: var(--on-bubble); text-align: left;
-  /* 回来得快：新一轮说话或点回来时 0.35s 亮起；退场是
-     说完停留 5 秒后 2 秒渐隐（见 .faded）。 */
-  transition: opacity 0.35s ease;
 }
-/* 聊天完成、气泡全亮停留 5 秒后开始渐隐，2 秒慢慢退场
-   （表情先转平静，气泡多留一会儿），画面只剩角色；
-   点舞台可唤回（Stage 里）。渐隐后不挡舞台的点击，文字
-   仍在 DOM 里。 */
-.bubble.faded { opacity: 0; pointer-events: none; transition-duration: ${BUBBLE_FADE}ms; }
 /* 玻璃层：向上多占尖的那一截（11px），clip-path 是泡体+尖的
    一条轮廓——同材质一整块，尖里透出的光和泡里是同一块玻璃，
    背景模糊也只算一次。阴影用 drop-shadow 跟着轮廓走（含尖），
@@ -217,6 +223,12 @@ export const CSS = pack.themeCss + `
 /* ---------- 输入区 ---------- */
 .composer { position: relative; z-index: 3; width: 100%; max-width: 668px; margin: 0 auto; padding: 10px 14px calc(14px + env(safe-area-inset-bottom)); }
 .note { padding: 5px 14px; border-radius: 999px; font-size: 12px; text-align: center; animation: appear 0.25s ease-out; }
+/* 留话小字行：气泡组件的一部分，泡体下方一行安静小字，翻
+   页按钮只带箭头与句数，不加卡片不加横幅；点按热区靠内边
+   距撑开，字面保持小。随气泡本体一起渐隐与唤回。 */
+.letter-meta { display: flex; align-items: center; justify-content: center; gap: 14px; margin: 0; font-size: 12px; letter-spacing: 0.04em; color: var(--muted); animation: appear 0.25s ease-out; }
+.letter-flip { appearance: none; background: none; border: 0; padding: 8px 4px; margin: -8px 0; font: inherit; color: inherit; cursor: pointer; }
+.letter-flip:active { opacity: 0.6; }
 /* 输入框和气泡同一块磨砂玻璃。 */
 .composer form {
   display: flex; align-items: center; gap: 4px; padding: 5px; border: 1px solid var(--bubble-line); border-radius: 999px;
@@ -385,7 +397,7 @@ export const CSS = pack.themeCss + `
 .archive-field textarea:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
 
 /* 手机上脸占得更大，气泡槽收矮一点、槽底仍贴输入框，顶边
-   就往下让出一截脖子，不贴着下巴（2026-12-28 手机实测
+   就往下让出一截脖子，不贴着下巴（2026-12-28 用户真机
    反馈顶边太高）；气泡封顶不变，一句话三四行照样读得完。 */
 @media (max-width: 700px) {
   .speech { height: 41svh; }

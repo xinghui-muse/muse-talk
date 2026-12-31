@@ -81,6 +81,19 @@ export type PromptCopy = {
   previousOpeningsNote: string;
   /** 开场任务（逐句送回）。 */
   openingTask: string;
+  /**
+   * 不在场留话提示的开头（场景、性子；处境说明在 talk.ts 拼）：
+   * {{title}}、{{name}}、{{datePrefix}}、{{period}}、{{clock}}、
+   * {{room}}。
+   */
+  proactiveIntro: string;
+  /** 留话任务（逐句送回或忍住，{{name}}、{{wakeId}}、{{emotions}}）。 */
+  proactiveTask: string;
+  /**
+   * 在场主动发起提示的开头（他就在跟前、沉默了一阵；处境说明
+   * 在 talk.ts 拼）：占位符同 proactiveIntro。
+   */
+  initiationIntro: string;
 };
 
 /** 共享记忆同步的文案：同步提示整份模板与相关动作说明。 */

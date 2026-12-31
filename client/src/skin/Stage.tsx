@@ -23,17 +23,48 @@
 //
 // 聊天完成、气泡全亮停留 5 秒后，再用 2 秒渐隐（表情先在
 // 2.5 秒停留后转平静，气泡多留一会儿让人读完，2026-12-28
-// 定），画面只剩角色本人；点一下舞台气泡就回来重读
+// 用户定），画面只剩角色本人；点一下舞台气泡就回来重读
 // （这次停留更久再淡），鼠标停在气泡上、手指摸着它滚动时
 // 不渐隐。渐隐只是视觉上的退场，文字仍留在 DOM 里（读屏
-// 照常），历史面板里也能重播。
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import type { Mood, UserBubble, WaitingFor } from "../core/talk";
+// 照常），历史面板里也能重播。留话呈现同一套节奏，只是全
+// 文一次呈现、没有语音领读，气泡停留用重读档（10 秒）够
+// 读完两三句再淡；翻页、重新呈现、点气泡播语音都重置停
+// 留。留话小字行（时间·上一条/下一条）是气泡组件的一部
+// 分，普通聊天气泡只是不显示这一行；渐隐、唤回与停留计时
+// 都随气泡本体走，小字与气泡同一节奏一起淡、一起回来。
+import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
+import type { Letter, Mood, UserBubble, WaitingFor } from "../core/talk";
 import { pack } from "../pack";
+
+/** 留话时刻的小字说法：今天只给时分，隔天带日期。 */
+function letterTimeLabel(iso: string): string {
+  const at = new Date(iso);
+  const now = new Date();
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const clock = `${pad(at.getHours())}:${pad(at.getMinutes())}`;
+  const sameDay =
+    at.getFullYear() === now.getFullYear() &&
+    at.getMonth() === now.getMonth() &&
+    at.getDate() === now.getDate();
+  if (sameDay) return clock;
+  const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+  const isYesterday =
+    at.getFullYear() === yesterday.getFullYear() &&
+    at.getMonth() === yesterday.getMonth() &&
+    at.getDate() === yesterday.getDate();
+  if (isYesterday) return `昨天 ${clock}`;
+  return `${at.getMonth() + 1}月${at.getDate()}日 ${clock}`;
+}
+
+const COUNT_WORD = ["", "一", "两", "三", "四", "五", "六", "七", "八", "九", "十"];
+function countWord(n: number): string {
+  return COUNT_WORD[n] ?? String(n);
+}
 
 // 说完（语音也播完）后气泡全亮停留这么久，再开始渐隐
 // （渐隐时长在样式里，2 秒）；点回来或摸过之后是重读，
-// 停留更久再渐隐。
+// 停留更久再渐隐。留话全文一次呈现、呈现即算读过，停留
+// 直接用重读档，别在他看清前淡掉。
 const FADE_HOLD = 5_000;
 const FADE_HOLD_REREAD = 10_000;
 
@@ -108,6 +139,151 @@ function userBubblePath(w: number, h: number): string {
  *  calm 已平静（可点回重读）。 */
 export type BubblePhase = "active" | "holding" | "resting" | "calm";
 
+/**
+ * 她的气泡组件：泡体加可选的小字行。留话呈现时小字行显示
+ * 时间与上一条/下一条（点按一条一条翻，不同条不同时呈现，
+ * 小字是唯一控件）；普通聊天气泡只是不显示这一行。渐隐类
+ * 落在组件本体上，泡体与小字同一节奏一起淡、点画面一起唤
+ * 回；停留计时在 Stage 里按组件本体算。轮廓、长高动画的
+ * ref 由 Stage 持有并传入（effect 在那边）。
+ */
+function HerBubble({
+  lines,
+  mood,
+  showDots,
+  showMoreDots,
+  letter,
+  faded,
+  bubbleRef,
+  glassRef,
+  outlineRef,
+  textRef,
+  onPlayLetter,
+  onFlipLetter,
+  onPointerEnter,
+  onPointerLeave,
+  onPointerCancel,
+}: {
+  lines: string[];
+  mood: Mood;
+  showDots: boolean;
+  showMoreDots: boolean;
+  letter: Letter | null;
+  faded: boolean;
+  bubbleRef: RefObject<HTMLDivElement | null>;
+  glassRef: RefObject<HTMLDivElement | null>;
+  outlineRef: RefObject<SVGPathElement | null>;
+  textRef: RefObject<HTMLParagraphElement | null>;
+  onPlayLetter: () => void;
+  onFlipLetter: (direction: -1 | 1) => void;
+  onPointerEnter: () => void;
+  onPointerLeave: () => void;
+  onPointerCancel: () => void;
+}) {
+  const note = letter?.notes[letter.index];
+  const before = letter?.index ?? 0;
+  const after = letter ? letter.notes.length - letter.index - 1 : 0;
+  return (
+    <div className={`bubble-unit${faded ? " faded" : ""}`}>
+      <div
+        className="bubble"
+        ref={bubbleRef}
+        aria-live="polite"
+        {...(letter
+          ? {
+              role: "button" as const,
+              tabIndex: 0,
+              "aria-label": pack.copy.letter.playLabel,
+              onKeyDown: (event: React.KeyboardEvent) => {
+                if (event.key === "Enter" || event.key === " ") {
+                  event.preventDefault();
+                  onPlayLetter();
+                }
+              },
+            }
+          : {})}
+        // 信件呈现时点气泡播当前条语音（懒合成，停留重置在
+        // Stage 的 playLetter）；普通气泡点按不做事（渐隐后
+        // 点舞台唤回在 main 上）。
+        onClick={() => {
+          if (letter) onPlayLetter();
+        }}
+        // 鼠标停在气泡上、手指摸着它滚动时不渐隐，松开后
+        // 按重读的时长再停留一会儿（Stage 计时）。
+        onPointerEnter={onPointerEnter}
+        onPointerLeave={onPointerLeave}
+        onPointerCancel={onPointerCancel}
+      >
+        {/* 玻璃层和描边共用同一条轮廓（泡体+尖尾巴一体，
+            轮廓在 Stage 的 effect 里按实际尺寸写入）：材质、
+            边线、阴影都跟着轮廓走，没有接缝。 */}
+        <div className="bubble-glass" ref={glassRef} aria-hidden="true" />
+        <svg className="bubble-outline" aria-hidden="true">
+          <path ref={outlineRef} />
+        </svg>
+        {showDots ? (
+          <span className="dots" role="img" aria-label={pack.copy.thinking}>
+            <i />
+            <i />
+            <i />
+          </span>
+        ) : (
+          <p ref={textRef}>
+            {lines.map((line, i) => (
+              // 已播放淡化（与 worldsim 聊聊同构）：正在说的
+              // 那句全亮，前面播过的退一档；补条在途时整条
+              // 都播过了、全部退档，等新一条从全亮开始；播
+              // 完回到全文全亮。
+              <span
+                key={i}
+                className={`seg${mood === "speaking" ? (i < lines.length - 1 ? " played" : "") : showMoreDots ? " played" : ""}`}
+              >
+                {line}
+              </span>
+            ))}
+            {showMoreDots && (
+              <span className="more-dots" role="img" aria-label={pack.copy.thinking}>
+                <i />
+                <i />
+                <i />
+              </span>
+            )}
+          </p>
+        )}
+      </div>
+      {/* 小字行：气泡组件的一部分，留话时才显示，随组件本
+          体一起渐隐与唤回。 */}
+      {letter && note && (
+        <p className="letter-meta">
+          {before > 0 && (
+            <button
+              type="button"
+              className="letter-flip"
+              aria-label={pack.copy.letter.before.replace("{{count}}", countWord(before))}
+              onClick={() => onFlipLetter(-1)}
+            >
+              ‹ {pack.copy.letter.before.replace("{{count}}", countWord(before))}
+            </button>
+          )}
+          <span>
+            {pack.copy.letter.leftAt.replace("{{time}}", letterTimeLabel(note.createdAt))}
+          </span>
+          {after > 0 && (
+            <button
+              type="button"
+              className="letter-flip"
+              aria-label={pack.copy.letter.after.replace("{{count}}", countWord(after))}
+              onClick={() => onFlipLetter(1)}
+            >
+              {pack.copy.letter.after.replace("{{count}}", countWord(after))} ›
+            </button>
+          )}
+        </p>
+      )}
+    </div>
+  );
+}
+
 export function Stage({
   mood,
   lines,
@@ -117,6 +293,9 @@ export function Stage({
   userBubbles,
   notice,
   phase,
+  letter,
+  onFlipLetter,
+  onPlayLetter,
 }: {
   mood: Mood;
   lines: string[];
@@ -128,6 +307,10 @@ export function Stage({
   notice: string | null;
   /** 气泡渐隐的阶段（见 BubblePhase）；停留计时在本文件里。 */
   phase: BubblePhase;
+  /** 信件式呈现的留话串；不在呈现时为 null（小字是唯一控件）。 */
+  letter: Letter | null;
+  onFlipLetter: (direction: -1 | 1) => void;
+  onPlayLetter: () => void;
 }) {
   const textRef = useRef<HTMLParagraphElement>(null);
   const userLinesRef = useRef<HTMLDivElement>(null);
@@ -165,7 +348,11 @@ export function Stage({
   // 气泡上或手指正摸着它（滚动重读），这时不淡、期限作废，
   // 松开后按重读时长重新起算；点回来重读同样按重读时长。
   // awake 记点回来的次数，用来重起停留计时。说话、等待、
-  // 新一轮开始时立刻恢复全亮，停留时长也回到默认。
+  // 新一轮开始时立刻恢复全亮，停留时长也回到默认（留话呈
+  // 现中回到重读档：点播语音期间 active，播完停满重读档
+  // 再淡）。留话每次呈现（进门、翻页、久别回来重新呈现同
+  // 一条）都是一次新停留：核心换一份 letter 对象进来，下
+  // 面按它重置，哪怕上一条已经淡了也重新亮起停满。
   const [faded, setFaded] = useState(false);
   const [held, setHeld] = useState(false);
   const [restWake, setRestWake] = useState(false);
@@ -177,7 +364,7 @@ export function Stage({
       fadeDeadlineRef.current = null;
       setFaded(false);
       setRestWake(false);
-      setHoldMs(FADE_HOLD);
+      setHoldMs(letter ? FADE_HOLD_REREAD : FADE_HOLD);
       return;
     }
     if (phase === "holding" && restWake) {
@@ -185,7 +372,13 @@ export function Stage({
       // active 时作废，下面按默认停留重新起算）。
       setRestWake(false);
     }
-    if (lines.length === 0 || held || faded) return;
+    if (held) {
+      // 摸着读时期限作废，松开后按当前停留时长重新起算
+      // （翻页重置写下的期限也一并作废，不在手底下淡掉）。
+      fadeDeadlineRef.current = null;
+      return;
+    }
+    if (lines.length === 0 || faded) return;
     // 第一次进停留（或摸过松开、点回来之后期限作废）时按
     // 当前停留时长定下期限；之后阶段流转、句子变化都只
     // 按同一期限算剩余。
@@ -195,7 +388,25 @@ export function Stage({
       Math.max(0, fadeDeadlineRef.current - Date.now()),
     );
     return () => clearTimeout(timer);
-  }, [phase, lines, held, restWake, holdMs, awake, faded]);
+  }, [phase, lines, held, restWake, holdMs, awake, faded, letter]);
+  // 留话呈现重置停留：letter 对象每次呈现都换新（进门、翻
+  // 页、删掉一条停到相邻条、久别回来重新呈现），气泡重新
+  // 全亮、停满重读档再渐隐。上面的计时 effect 先跑一趟也
+  // 无妨：这里改了期限并递增 awake，它会按新期限重算。
+  useEffect(() => {
+    if (!letter) return;
+    setFaded(false);
+    setRestWake(false);
+    setHoldMs(FADE_HOLD_REREAD);
+    // 语音还在播（active）时不先写期限，播完进停留再按重
+    // 读档起算，免得声音还没停期限先到了。
+    fadeDeadlineRef.current =
+      phase === "active" ? null : Date.now() + FADE_HOLD_REREAD;
+    setAwake((n) => n + 1);
+    // 只认 letter 换新这一件事；phase 是呈现那一刻的快照，
+    // 阶段流转不重跑这里（不然每次流转都把停留重新拉满）。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [letter]);
   // 派生出真正生效的渐隐：期限到了才带上渐隐类；新一轮刚
   // 开始、状态还没来得及重置的那一帧也不带着旧的渐隐上场。
   const bubbleFaded = lines.length > 0 && phase !== "active" && faded;
@@ -319,6 +530,18 @@ export function Stage({
 
   const allUserLeaving = userBubbles.length > 0 && userBubbles.every((b) => b.status === "leaving");
 
+  // 点气泡播留话语音：停留从点按重置（气泡重新全亮停满重
+  // 读档）。有语音时 active 阶段会接管计时、播完再停满；
+  // 声音关着没有语音状态可接管，就靠这里重置的期限。
+  const playLetter = () => {
+    setFaded(false);
+    setRestWake(false);
+    setHoldMs(FADE_HOLD_REREAD);
+    fadeDeadlineRef.current = Date.now() + FADE_HOLD_REREAD;
+    setAwake((n) => n + 1);
+    onPlayLetter();
+  };
+
   return (
     <main
       className="stage"
@@ -334,14 +557,21 @@ export function Stage({
     >
       <span className="sr-only" role="img" aria-label={name} />
       <div className="speech">
-        {showBubble ? (
-          <div
+        {showBubble || letter ? (
+          <HerBubble
             key="reply"
-            className={`bubble${bubbleFaded ? " faded" : ""}`}
-            ref={bubbleRef}
-            aria-live="polite"
-            // 鼠标停在气泡上、手指摸着它滚动时不渐隐，松开后
-            // 按重读的时长再停留一会儿。
+            lines={lines}
+            mood={mood}
+            showDots={showDots}
+            showMoreDots={showMoreDots}
+            letter={letter}
+            faded={bubbleFaded}
+            bubbleRef={bubbleRef}
+            glassRef={glassRef}
+            outlineRef={outlineRef}
+            textRef={textRef}
+            onPlayLetter={playLetter}
+            onFlipLetter={onFlipLetter}
             onPointerEnter={() => {
               setHeld(true);
               setHoldMs(FADE_HOLD_REREAD);
@@ -350,44 +580,7 @@ export function Stage({
             }}
             onPointerLeave={() => setHeld(false)}
             onPointerCancel={() => setHeld(false)}
-          >
-            {/* 玻璃层和描边共用同一条轮廓（泡体+尖尾巴一体，
-                轮廓在上面的 effect 里按实际尺寸写入）：材质、
-                边线、阴影都跟着轮廓走，没有接缝。 */}
-            <div className="bubble-glass" ref={glassRef} aria-hidden="true" />
-            <svg className="bubble-outline" aria-hidden="true">
-              <path ref={outlineRef} />
-            </svg>
-            {showDots ? (
-              <span className="dots" role="img" aria-label={pack.copy.thinking}>
-                <i />
-                <i />
-                <i />
-              </span>
-            ) : (
-              <p ref={textRef}>
-                {lines.map((line, i) => (
-                  // 已播放淡化（与 worldsim 聊聊同构）：正在说的
-                  // 那句全亮，前面播过的退一档；补条在途时整条
-                  // 都播过了、全部退档，等新一条从全亮开始；播
-                  // 完回到全文全亮。
-                  <span
-                    key={i}
-                    className={`seg${mood === "speaking" ? (i < lines.length - 1 ? " played" : "") : showMoreDots ? " played" : ""}`}
-                  >
-                    {line}
-                  </span>
-                ))}
-                {showMoreDots && (
-                  <span className="more-dots" role="img" aria-label={pack.copy.thinking}>
-                    <i />
-                    <i />
-                    <i />
-                  </span>
-                )}
-              </p>
-            )}
-          </div>
+          />
         ) : null}
         {/* 通知条排在她气泡下方、两个气泡之间的空隙里，
             出现消失都不顶动她钉死的顶边。 */}

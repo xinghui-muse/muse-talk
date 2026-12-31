@@ -95,6 +95,12 @@ export const copy: ClientCopy = {
   soundOn: "开",
   soundOff: "关",
   replyTimeout: "她的回复一直没到。再跟她说一句试试。",
+  letter: {
+    leftAt: "{{time}} 留的话",
+    before: "前面还有{{count}}句",
+    after: "后面还有{{count}}句",
+    playLabel: "听她留的这句话",
+  },
   fallbackGreeting: "你来啦。晨光刚落进温室，坐会儿吧，慢慢说。",
   widgetGreeting: "你来啦。晨光刚落进温室，我怀里这盆小苗昨天才分出来，坐会儿吧。",
 };

@@ -117,9 +117,17 @@ export type DesireSnapshot = {
  * 不追溯衰减与落压，按初始值起账、钉住不动。
  */
 export type DesireEvent = {
-  /** 幂等键 "turn:<id>" / "opening:<id>"，一轮一笔。 */
+  /** 幂等键 "turn:<id>" / "opening:<id>" / "absence:<唤起 id>"，一轮一笔。 */
   key: string;
-  kind: "turn" | "opening";
+  /**
+   * turn 回复结算、opening 开场结算、absence 不在场结算
+   * （主动留话的心跳唤起时结算内在变化，设计
+   * docs/PROACTIVE-CHAT.md；条目存 settings 的
+   * absence_events，带 noteTurnId 时指回那条留话）。
+   */
+  kind: "turn" | "opening" | "absence";
+  /** 不在场结算这次留了话时，那条留话的轮次 id；只结算没留言为 null。 */
+  noteTurnId?: number | null;
   desireShift: number;
   restraintShift: number;
   pressureShift: number;
@@ -654,7 +662,11 @@ export function parseDesireEvent(json: string | null): DesireEvent | null {
   try {
     const raw = JSON.parse(json) as Partial<DesireEvent>;
     const num = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value);
-    if (typeof raw.key !== "string" || (raw.kind !== "turn" && raw.kind !== "opening")) return null;
+    if (
+      typeof raw.key !== "string" ||
+      (raw.kind !== "turn" && raw.kind !== "opening" && raw.kind !== "absence")
+    )
+      return null;
     if (!num(raw.settledAt) || !raw.snapshot) return null;
     const snap = raw.snapshot as Partial<DesireSnapshot>;
     if (!num(snap.desire) || !num(snap.threshold) || !num(snap.restraint) || !num(snap.afterglow)) return null;
@@ -664,6 +676,9 @@ export function parseDesireEvent(json: string | null): DesireEvent | null {
     return {
       key: raw.key,
       kind: raw.kind,
+      ...(raw.kind === "absence"
+        ? { noteTurnId: num(raw.noteTurnId) ? raw.noteTurnId : null }
+        : {}),
       desireShift: num(raw.desireShift) ? raw.desireShift : 0,
       restraintShift: num(raw.restraintShift) ? raw.restraintShift : 0,
       pressureShift: num(raw.pressureShift) ? raw.pressureShift : 0,

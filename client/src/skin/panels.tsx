@@ -486,7 +486,9 @@ export function LogPanel({
                   ? "没删掉，再试一次？"
                   : turn.kind === "opening"
                     ? "删掉这段开场？相关记忆也会一起删。"
-                    : `删掉这条？${state.characterName}的回应和相关记忆也会一起删。`}
+                    : turn.kind === "note"
+                      ? "删掉这条留话？相关记忆也会一起删。"
+                      : `删掉这条？${state.characterName}的回应和相关记忆也会一起删。`}
               </span>
               <button
                 className="button small danger"
@@ -514,7 +516,7 @@ export function LogPanel({
             }
             onReplay={onClose}
             onDelete={
-              turn.kind === "opening" && confirmingId !== turn.id
+              (turn.kind === "opening" || turn.kind === "note") && confirmingId !== turn.id
                 ? () => {
                     setConfirmingId(turn.id);
                     setDeleteFailedId(null);

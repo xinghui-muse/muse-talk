@@ -51,22 +51,35 @@ import {
 import {
   character,
   distillationPrompt,
+  durationLabel,
   EMOTIONS,
   gateJudgmentPrompt,
   gateStrictness,
   gateVerificationPrompt,
   isEmotion,
   lastInteractionLabel,
+  noteAtLabel,
   openingPrompt,
+  proactivePrompt,
   replyPrompt,
   syncPrompt,
   type Bubble,
   type GateCheck,
   type HistoryEntry,
   type LocalTime,
+  type NoteThreadContext,
   type PromptContext,
   type Segment,
 } from "./talk";
+import {
+  decideHeartbeat,
+  INITIATION_COOLDOWN_MS,
+  noteAllowed,
+  parseProactiveState,
+  phaseOfHour,
+  PRESENCE_SILENCE_MS,
+  type ProactiveState,
+} from "./proactive";
 import {
   ancestorsOf,
   coveringEpisode,
@@ -119,9 +132,18 @@ const bubbleSchema = z.object({
 });
 const turnSchema = z.object({
   id: z.number(),
-  // turn 是用户说的一轮，opening 是角色先开口的开场（userText 为空）。
+  // turn 是用户说的一轮，opening 是角色先开口的开场，note 是
+  // 他不在时她留的话（后两者 userText 为空）。
   kind: z.string(),
   openingId: z.number().nullable(),
+  /** 留话所属串（串里第一条的 id）；普通轮次为 null。 */
+  threadId: z.number().nullable(),
+  /** 留话被他翻到读过的时刻；未读或普通轮次为 null。 */
+  readAt: z.string().nullable(),
+  /** 留话串闭合的时刻；未闭合或普通轮次为 null。 */
+  closedAt: z.string().nullable(),
+  /** 留话时她停在的表情；普通轮次为 null。 */
+  noteEmotion: z.string().nullable(),
   userText: z.string(),
   createdAt: z.string(),
   dispatched: z.boolean(),
@@ -188,6 +210,10 @@ function toTurn(row: TurnRow) {
     id: row.id,
     kind: row.kind,
     openingId: row.openingId,
+    threadId: row.threadId,
+    readAt: row.readAt ? row.readAt.toISOString() : null,
+    closedAt: row.closedAt ? row.closedAt.toISOString() : null,
+    noteEmotion: row.noteEmotion,
     userText: row.userText,
     createdAt: row.createdAt.toISOString(),
     dispatched: row.dispatched === 1,
@@ -244,17 +270,14 @@ const localTimeFields = {
 /** 距上次互动超过这么久，重新进入才由角色再先开口承接。 */
 const OPENING_GAP = 30 * 60_000;
 
-/** 粗时段：清晨/白天/黄昏/夜里/深夜，沿一天的顺序编号。 */
-function phaseOf(hour: number): number {
-  if (hour >= 5 && hour < 8) return 0;
-  if (hour >= 8 && hour < 17) return 1;
-  if (hour >= 17 && hour < 20) return 2;
-  if (hour >= 20 && hour < 23) return 3;
-  return 4;
-}
+/** 粗时段编号与主动留话心跳共用一套（proactive.ts phaseOfHour）。 */
+const phaseOf = phaseOfHour;
 
-/** 某个时刻在对方时区下的本地日期与小时；时区无效时返回 null。 */
-function localParts(at: Date, timezone?: string): { dateKey: string; hour: number } | null {
+/** 某个时刻在对方时区下的本地日期与时分；时区无效时返回 null。 */
+function localParts(
+  at: Date,
+  timezone?: string,
+): { dateKey: string; hour: number; minute: number } | null {
   if (!timezone) return null;
   try {
     const parts = new Intl.DateTimeFormat("en-CA", {
@@ -263,12 +286,14 @@ function localParts(at: Date, timezone?: string): { dateKey: string; hour: numbe
       month: "2-digit",
       day: "2-digit",
       hour: "2-digit",
+      minute: "2-digit",
       hourCycle: "h23",
     }).formatToParts(at);
     const get = (type: string) => parts.find((p) => p.type === type)?.value ?? "";
     const hour = Number(get("hour")) % 24;
-    if (!get("year") || Number.isNaN(hour)) return null;
-    return { dateKey: `${get("year")}-${get("month")}-${get("day")}`, hour };
+    const minute = Number(get("minute"));
+    if (!get("year") || Number.isNaN(hour) || Number.isNaN(minute)) return null;
+    return { dateKey: `${get("year")}-${get("month")}-${get("day")}`, hour, minute };
   } catch {
     return null;
   }
@@ -446,7 +471,29 @@ type DesireLedgerEntry = {
   /** 这笔流水存着的记录位置（开场两处镜像）。 */
   turnIds: number[];
   openingIds: number[];
+  /** 不在场结算条目：存 settings 的 absence_events，不在轮次记录上。 */
+  absence: boolean;
 };
+
+/** 不在场结算条目（settings 的 absence_events JSON 数组）。 */
+async function loadAbsenceEvents(ctx: Ctx): Promise<DesireEvent[]> {
+  const raw = await loadSetting(ctx, "absence_events");
+  if (!raw) return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.flatMap((item) => {
+      const event = parseDesireEvent(JSON.stringify(item));
+      return event && event.kind === "absence" ? [event] : [];
+    });
+  } catch {
+    return [];
+  }
+}
+
+async function saveAbsenceEvents(ctx: Ctx, events: DesireEvent[]) {
+  await saveSetting(ctx, "absence_events", JSON.stringify(events));
+}
 
 type DesireLedger = {
   opening: DesireOpeningBalance;
@@ -474,10 +521,14 @@ async function loadDesireAdjustments(ctx: Ctx): Promise<DesireAdjustment[]> {
   });
 }
 
-/** 收集全部流水：turns 与 openings 两处按 key 去重，位置都记下。 */
+/**
+ * 收集全部流水：turns 与 openings 两处按 key 去重、位置都记
+ * 下，再并上不在场结算条目（absence_events，主动留话心跳结
+ * 算的内在变化，同一本账同一时间线）。
+ */
 async function loadDesireEntries(ctx: Ctx): Promise<DesireLedgerEntry[]> {
   const db = ctx.db<typeof schema>();
-  const [turnRows, openingRows] = await Promise.all([
+  const [turnRows, openingRows, absenceEvents] = await Promise.all([
     db
       .select({ id: schema.turns.id, desireEvent: schema.turns.desireEvent })
       .from(schema.turns)
@@ -486,18 +537,23 @@ async function loadDesireEntries(ctx: Ctx): Promise<DesireLedgerEntry[]> {
       .select({ id: schema.openings.id, desireEvent: schema.openings.desireEvent })
       .from(schema.openings)
       .where(isNotNull(schema.openings.desireEvent)),
+    loadAbsenceEvents(ctx),
   ]);
   const byKey = new Map<string, DesireLedgerEntry>();
   const add = (json: string | null, turnId: number | null, openingId: number | null) => {
     const event = parseDesireEvent(json);
     if (!event) return;
-    const entry = byKey.get(event.key) ?? { event, turnIds: [], openingIds: [] };
+    const entry = byKey.get(event.key) ?? { event, turnIds: [], openingIds: [], absence: false };
     if (turnId !== null) entry.turnIds.push(turnId);
     if (openingId !== null) entry.openingIds.push(openingId);
     byKey.set(event.key, entry);
   };
   for (const row of turnRows) add(row.desireEvent, row.id, null);
   for (const row of openingRows) add(row.desireEvent, null, row.id);
+  for (const event of absenceEvents) {
+    if (!byKey.has(event.key))
+      byKey.set(event.key, { event, turnIds: [], openingIds: [], absence: true });
+  }
   return [...byKey.values()];
 }
 
@@ -673,9 +729,14 @@ async function replayDesireLedger(ctx: Ctx, opening: DesireOpeningBalance): Prom
       .values({ key: "desire_state", value: JSON.stringify(state) })
       .onConflictDoUpdate({ target: schema.settings.key, set: { value: JSON.stringify(state) } }),
   ];
+  const absenceEvents: DesireEvent[] = [];
   for (const event of events) {
     const entry = byKey.get(event.key);
     if (!entry) continue;
+    if (entry.absence) {
+      absenceEvents.push(event);
+      continue;
+    }
     const json = JSON.stringify(event);
     for (const turnId of entry.turnIds)
       statements.push(db.update(schema.turns).set({ desireEvent: json }).where(eq(schema.turns.id, turnId)));
@@ -684,8 +745,235 @@ async function replayDesireLedger(ctx: Ctx, opening: DesireOpeningBalance): Prom
         db.update(schema.openings).set({ desireEvent: json }).where(eq(schema.openings.id, openingId)),
       );
   }
+  if (absenceEvents.length || entries.some((entry) => entry.absence)) {
+    const value = JSON.stringify(absenceEvents);
+    statements.push(
+      db
+        .insert(schema.settings)
+        .values({ key: "absence_events", value })
+        .onConflictDoUpdate({ target: schema.settings.key, set: { value } }),
+    );
+  }
   const [first, ...rest] = statements;
   if (first) await db.batch([first, ...rest]);
+}
+
+/**
+ * 主动留话（设计 docs/PROACTIVE-CHAT.md）：心跳状态存 settings
+ * 的 proactive_state，判定纯逻辑在 proactive.ts。不在场结算
+ * 入同一本账（absence_events 条目，kind 为 absence），留话复
+ * 用 turns 记录（kind 为 note）。留话与心跳结算不算互动。
+ * 心跳的在场判定只认上次真聊天（他发话的轮次，lastChatAt
+ * 现算）：开场、进门、刷新、状态读取都不算聊天，距上次聊天
+ * 超过 30 分钟即不在场。lastSeenAt（进门/说话/翻留话）只供
+ * 唤起后复核他回来没、与时区。
+ */
+async function loadProactiveState(ctx: Ctx): Promise<ProactiveState> {
+  return parseProactiveState(await loadSetting(ctx, "proactive_state"));
+}
+
+async function saveProactiveState(ctx: Ctx, state: ProactiveState) {
+  await saveSetting(ctx, "proactive_state", JSON.stringify(state));
+}
+
+/** 他进门/说话/翻留话：刷新 lastSeenAt 与时区（不作在场判定，判定认上次聊天）。 */
+async function touchPresence(ctx: Ctx, timezone?: string) {
+  const state = await loadProactiveState(ctx);
+  await saveProactiveState(ctx, {
+    ...state,
+    lastSeenAt: Date.now(),
+    timezone: timezone ?? state.timezone,
+  });
+}
+
+/**
+ * 他上次真聊天的时刻：他发话的轮次（kind 为 turn）最新一条
+ * 的时刻。开场、进门、刷新、状态读取、留话与心跳结算都不
+ * 算聊天——心跳在场判定与 absentMinutes 只认它。从没聊过
+ * 为 null。
+ */
+async function lastChatAt(ctx: Ctx): Promise<number | null> {
+  const db = ctx.db<typeof schema>();
+  const [lastUser] = await db
+    .select({ createdAt: schema.turns.createdAt })
+    .from(schema.turns)
+    .where(eq(schema.turns.kind, "turn"))
+    .orderBy(desc(schema.turns.createdAt), desc(schema.turns.id))
+    .limit(1);
+  return lastUser?.createdAt.getTime() ?? null;
+}
+
+/** 还没闭合的留话串（最新一串的全部条目，按留话先后）；没有为 null。 */
+async function openNoteThread(ctx: Ctx): Promise<TurnRow[] | null> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select()
+    .from(schema.turns)
+    .where(and(eq(schema.turns.kind, "note"), sql`${schema.turns.closedAt} IS NULL`))
+    .orderBy(asc(schema.turns.createdAt), asc(schema.turns.id));
+  if (!rows.length) return null;
+  const threadId = rows.at(-1)?.threadId;
+  return rows.filter((row) => row.threadId === threadId);
+}
+
+/**
+ * 还没被他回应的留话串（最新一串，且他上次开口在它之前）：
+ * 信件呈现认它——读完闭合了也一样，他读过没回再回来，字幕
+ * 还在、她等着，不生成新开场追问；他开口回话后串进历史，
+ * 呈现自然结束。没有为 null。
+ */
+async function unansweredNoteThread(ctx: Ctx): Promise<TurnRow[] | null> {
+  const db = ctx.db<typeof schema>();
+  const [lastUser] = await db
+    .select({ createdAt: schema.turns.createdAt })
+    .from(schema.turns)
+    .where(eq(schema.turns.kind, "turn"))
+    .orderBy(desc(schema.turns.createdAt), desc(schema.turns.id))
+    .limit(1);
+  return latestNoteThreadSince(ctx, lastUser?.createdAt.getTime() ?? 0);
+}
+
+/** 某个时刻之后留的话里最新一串（他上次开口之后她留的）；没有为 null。 */
+async function latestNoteThreadSince(ctx: Ctx, afterMs: number): Promise<TurnRow[] | null> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select()
+    .from(schema.turns)
+    .where(and(eq(schema.turns.kind, "note"), gt(schema.turns.createdAt, new Date(afterMs))))
+    .orderBy(asc(schema.turns.createdAt), asc(schema.turns.id));
+  if (!rows.length) return null;
+  const threadId = rows.at(-1)?.threadId;
+  return rows.filter((row) => row.threadId === threadId);
+}
+
+/** 闭合一串留话：每条落 closedAt，没读过的读过时刻一并补上（回话即读完）。 */
+async function closeNoteThread(ctx: Ctx, notes: TurnRow[], now = new Date()) {
+  const db = ctx.db<typeof schema>();
+  const statements: BatchItem<"sqlite">[] = notes.map((note) =>
+    db
+      .update(schema.turns)
+      .set({ closedAt: now, readAt: note.readAt ?? now })
+      .where(eq(schema.turns.id, note.id)),
+  );
+  const [first, ...rest] = statements;
+  if (first) await db.batch([first, ...rest]);
+}
+
+/** 今天（他本地日）已经留了几条；时区未知按最近 24 小时算。 */
+async function notesTodayCount(ctx: Ctx, timezone: string | null): Promise<number> {
+  const db = ctx.db<typeof schema>();
+  const since = new Date(Date.now() - 48 * 60 * 60_000);
+  const rows = await db
+    .select({ createdAt: schema.turns.createdAt })
+    .from(schema.turns)
+    .where(and(eq(schema.turns.kind, "note"), gte(schema.turns.createdAt, since)));
+  const todayKey = timezone ? localParts(new Date(), timezone)?.dateKey : null;
+  if (!todayKey || !timezone)
+    return rows.filter((row) => Date.now() - row.createdAt.getTime() < 24 * 60 * 60_000).length;
+  return rows.filter((row) => localParts(row.createdAt, timezone)?.dateKey === todayKey).length;
+}
+
+/** 他本地明天零点的 epoch ms（读过没回的冷却，下一串至少隔天）。 */
+function nextLocalMidnight(now: number, timezone: string | null): number {
+  const parts = timezone ? localParts(new Date(now), timezone) : null;
+  if (!parts) return now + 12 * 60 * 60_000;
+  const sinceMidnight = (parts.hour * 60 + parts.minute) * 60_000;
+  return now - sinceMidnight + 24 * 60 * 60_000;
+}
+
+/** 留话串给页面的样子：信件式呈现认它（一条一条翻、默认最后一条）。 */
+const letterSchema = z.object({
+  threadId: z.number(),
+  notes: z.array(
+    z.object({
+      id: z.number(),
+      createdAt: z.string(),
+      segments: z.array(segmentSchema),
+      emotion: z.string(),
+      readAt: z.string().nullable(),
+    }),
+  ),
+});
+
+function toLetter(notes: TurnRow[]) {
+  const first = notes[0];
+  if (!first) return null;
+  return {
+    threadId: first.threadId ?? first.id,
+    notes: notes.map((note) => {
+      const segments = parseSegments(note.segments) ?? [];
+      return {
+        id: note.id,
+        createdAt: note.createdAt.toISOString(),
+        segments,
+        emotion: note.noteEmotion ?? segments.at(-1)?.emotion ?? "neutral",
+        readAt: note.readAt ? note.readAt.toISOString() : null,
+      };
+    }),
+  };
+}
+
+/**
+ * 不在场结算一笔：小幅钳制（渴望/调节/压力 ±8、防御 ±3，
+ * released 不在场不成立），条目入 absence_events 与同一本账，
+ * 缓存随之更新。wakeId 幂等：同一趟唤起重试不重复入账。
+ */
+async function settleAbsence(
+  ctx: Ctx,
+  settlement: DesireSettlement,
+  wakeId: string,
+  noteTurnId: number | null,
+): Promise<DesireEvent> {
+  const key = `absence:${wakeId}`;
+  const existing = (await loadAbsenceEvents(ctx)).find((event) => event.key === key);
+  if (existing) return existing;
+  const clampShift = (value: number | undefined, cap: number) =>
+    Math.min(cap, Math.max(-cap, value ?? 0));
+  const small: DesireSettlement = {
+    desireShift: clampShift(settlement.desireShift, 8),
+    restraintShift: clampShift(settlement.restraintShift, 8),
+    pressureShift: clampShift(settlement.pressureShift, 8),
+    defenseShift: clampShift(settlement.defenseShift, 3),
+    released: false,
+    feeling: settlement.feeling,
+  };
+  const ledger = await loadDesireLedger(ctx);
+  const now = Date.now();
+  const result = settleDesire(ledger.state, small, key, now);
+  const feeling = small.feeling?.trim();
+  const event: DesireEvent = {
+    key,
+    kind: "absence",
+    noteTurnId,
+    desireShift: small.desireShift ?? 0,
+    restraintShift: small.restraintShift ?? 0,
+    pressureShift: small.pressureShift ?? 0,
+    defenseShift: small.defenseShift ?? 0,
+    appliedDesireShift: result.appliedDesireShift,
+    appliedRestraintShift: result.appliedRestraintShift,
+    appliedPressureShift: result.appliedPressureShift,
+    appliedDefenseShift: result.appliedDefenseShift,
+    released: false,
+    feeling: feeling ? feeling : null,
+    settledAt: now,
+    timezone: result.state.timezone,
+    snapshot: snapshotOf(result.state),
+  };
+  const events = [...(await loadAbsenceEvents(ctx)), event];
+  const db = ctx.db<typeof schema>();
+  const stateJson = JSON.stringify(result.state);
+  const eventsJson = JSON.stringify(events);
+  await db.batch([
+    db
+      .insert(schema.settings)
+      .values({ key: "desire_state", value: stateJson })
+      .onConflictDoUpdate({ target: schema.settings.key, set: { value: stateJson } }),
+    db
+      .insert(schema.settings)
+      .values({ key: "absence_events", value: eventsJson })
+      .onConflictDoUpdate({ target: schema.settings.key, set: { value: eventsJson } }),
+  ]);
+  return event;
 }
 
 /**
@@ -1293,7 +1581,13 @@ async function gateSuperseded(ctx: Ctx, target: GateTarget, seq: number): Promis
     const [newer] = await db
       .select({ id: schema.turns.id })
       .from(schema.turns)
-      .where(and(gt(schema.turns.id, target.turnId), ne(schema.turns.kind, "opening")))
+      .where(
+        and(
+          gt(schema.turns.id, target.turnId),
+          ne(schema.turns.kind, "opening"),
+          ne(schema.turns.kind, "note"),
+        ),
+      )
       .limit(1);
     if (newer) return true;
     const [row] = await db
@@ -1313,7 +1607,13 @@ async function gateSuperseded(ctx: Ctx, target: GateTarget, seq: number): Promis
   const [spoken] = await db
     .select({ id: schema.turns.id })
     .from(schema.turns)
-    .where(and(ne(schema.turns.kind, "opening"), gt(schema.turns.createdAt, opening.createdAt)))
+    .where(
+      and(
+        ne(schema.turns.kind, "opening"),
+        ne(schema.turns.kind, "note"),
+        gt(schema.turns.createdAt, opening.createdAt),
+      ),
+    )
     .limit(1);
   if (spoken) return true;
   const bubbles = parseBubbles(opening.bubbles) ?? [];
@@ -1469,6 +1769,7 @@ function toHistoryEntries(resident: ResidentEntry[]): HistoryEntry[] {
       : {
           userText: entry.row.userText,
           segments: parseSegments(entry.row.segments),
+          kind: entry.row.kind,
           at: entry.row.createdAt,
         },
   );
@@ -1708,6 +2009,10 @@ export const Actions = {
       latestOpening: openingSchema.nullable(),
       /** 上次的声音选择；还没选过为 null，页面用本地记录或默认开。 */
       soundEnabled: z.boolean().nullable(),
+      /** 还没闭合的留话串（信件式呈现）；没有为 null。 */
+      letter: letterSchema.nullable(),
+      /** 比较线读数（懒衰减后）：在场档本地检查认它，不另发请求。 */
+      desireLine: z.object({ desire: z.number(), restraint: z.number() }),
     }),
     async handler(ctx) {
       const db = ctx.db<typeof schema>();
@@ -1736,6 +2041,8 @@ export const Actions = {
         oldestAt === null
           ? false
           : (await loadDesireAdjustments(ctx)).some((a) => a.adjustedAt < oldestAt);
+      const desire = await desireForPrompt(ctx);
+      const thread = await unansweredNoteThread(ctx);
       return {
         turns: rows.reverse().map(toTurn),
         hasOlderTurns: older !== undefined || olderAdjustment,
@@ -1743,6 +2050,8 @@ export const Actions = {
         character: { name: archiveName(sections), greeting: archiveGreeting(sections) },
         latestOpening: latestOpening ? toOpening(latestOpening) : null,
         soundEnabled: await loadSoundEnabled(ctx),
+        letter: thread ? toLetter(thread) : null,
+        desireLine: { desire: desire.desire, restraint: desire.restraint },
       };
     },
   }),
@@ -1829,6 +2138,38 @@ export const Actions = {
       const memories = await db.select().from(schema.memories).orderBy(asc(schema.memories.id)).limit(MEMORY_LIMIT);
       const texts = args.texts?.length ? args.texts : [args.text];
       const dispatchKind = args.dispatchKind ?? "first";
+      // 他开口了：lastSeenAt 刷新，读过没回的冷却清掉。留话串
+      // （他上次开口之后她留的）带进提示——她知道话悬了多久、
+      // 他读到哪条；还没闭合的串随这次回话闭合进历史，提炼
+      // 检查点在闭合时查一次（未读串挡住开场的日子不断档）。
+      await touchPresence(ctx, args.timezone);
+      const proactive = await loadProactiveState(ctx);
+      if (proactive.cooldownUntil !== null)
+        await saveProactiveState(ctx, { ...proactive, cooldownUntil: null });
+      const [lastUserBefore] = await db
+        .select({ createdAt: schema.turns.createdAt })
+        .from(schema.turns)
+        .where(eq(schema.turns.kind, "turn"))
+        .orderBy(desc(schema.turns.createdAt), desc(schema.turns.id))
+        .limit(1);
+      const threadNotes = await latestNoteThreadSince(
+        ctx,
+        lastUserBefore?.createdAt.getTime() ?? 0,
+      );
+      const noteThread: NoteThreadContext | null = threadNotes?.length
+        ? {
+            notes: threadNotes.map((note) => ({
+              text: (parseSegments(note.segments) ?? []).map((seg) => seg.text).join(""),
+              atLabel: noteAtLabel(note.createdAt, args.timezone),
+              read: note.readAt !== null,
+            })),
+            suspendedLabel: durationLabel(threadNotes[0]?.createdAt.getTime() ?? Date.now()),
+          }
+        : null;
+      const openThread = threadNotes?.some((note) => note.closedAt === null)
+        ? threadNotes
+        : null;
+      if (openThread) await closeNoteThread(ctx, openThread);
       // 连续对话同一轮：合并重发/停下来了更新同一条记录（用户
       // 段落累积、她的短应答与正式回复都在这一轮里），历史上下文
       // 不重复带这一轮本身——这次的话和她已说出口的应答在提示的
@@ -1862,7 +2203,7 @@ export const Actions = {
       const [previousTurn] = await db
         .select()
         .from(schema.turns)
-        .where(ne(schema.turns.id, turnRow.id))
+        .where(and(ne(schema.turns.id, turnRow.id), ne(schema.turns.kind, "note")))
         .orderBy(desc(schema.turns.createdAt), desc(schema.turns.id))
         .limit(1);
       const { sections } = await loadArchive(ctx);
@@ -1902,6 +2243,7 @@ export const Actions = {
         timezone: args.timezone,
         lastInteraction: previousAt ? lastInteractionLabel(previousAt, args.timezone) : null,
         desire: await desireForPrompt(ctx, args.timezone),
+        noteThread,
       });
       let dispatched = false;
       let error: string | null = null;
@@ -1917,6 +2259,17 @@ export const Actions = {
         .set({ dispatched: dispatched ? 1 : 0, error })
         .where(eq(schema.turns.id, turnRow.id))
         .returning();
+      // 留话串刚随回话闭合：提炼检查点查一次（日期门在
+      // maybeDispatchDistillation，失败不挡回复）。
+      if (openThread) {
+        const todayKey =
+          args.year && args.month && args.day
+            ? `${args.year}-${String(args.month).padStart(2, "0")}-${String(args.day).padStart(2, "0")}`
+            : localDateKey(new Date(), args.timezone);
+        await maybeDispatchDistillation(ctx, { timezone: args.timezone, todayKey }).catch(
+          () => false,
+        );
+      }
       return { turn: toTurn(updated ?? turnRow) };
     },
   }),
@@ -2023,13 +2376,24 @@ export const Actions = {
   startOpening: defineAction({
     description: pack.startOpeningDescription,
     request: z.object(localTimeFields),
-    response: z.object({ opening: openingSchema.nullable() }),
+    response: z.object({
+      opening: openingSchema.nullable(),
+      /** 还没闭合的留话串：有则信件式呈现、不生成新开场。 */
+      letter: letterSchema.nullable(),
+    }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
+      // 他进来了：进门时刻与时区记下（唤起后回来复核认它；
+      // 心跳在场判定认上次聊天，进门不算聊天）。
+      await touchPresence(ctx, args.timezone);
+      // 未读留话优先于新开场：话已经在那儿等了他一阵，间隔与
+      // 时段变化都不例外，不生成新问候盖掉它（也省一次调用）。
+      const thread = await unansweredNoteThread(ctx);
+      if (thread) return { opening: null, letter: toLetter(thread) };
       const [latest] = await db.select().from(schema.openings).orderBy(desc(schema.openings.id)).limit(1);
       // 上一次开场还在生成中就接着等它，不重复派任务（页面重载、双开时）。
       if (latest && !latest.segments && latest.dispatched === 1 && Date.now() - latest.createdAt.getTime() < 180_000) {
-        return { opening: toOpening(latest) };
+        return { opening: toOpening(latest), letter: null };
       }
       const history = await db.select().from(schema.turns).orderBy(desc(schema.turns.createdAt), desc(schema.turns.id)).limit(HISTORY_TURNS);
       const memories = await db.select().from(schema.memories).orderBy(asc(schema.memories.id)).limit(MEMORY_LIMIT);
@@ -2038,9 +2402,22 @@ export const Actions = {
         .filter((o) => o.segments)
         .slice(0, 3)
         .map((o) => (parseSegments(o.segments) ?? []).map((seg) => seg.text).join(""));
+      // 防重复参照带上最近留话：重逢开场不复述她留过的话。
+      const recentNotes = await db
+        .select()
+        .from(schema.turns)
+        .where(eq(schema.turns.kind, "note"))
+        .orderBy(desc(schema.turns.createdAt), desc(schema.turns.id))
+        .limit(3);
+      const previousNotes = recentNotes.map((note) =>
+        (parseSegments(note.segments) ?? []).map((seg) => seg.text).join(""),
+      );
+      // 活动时间分开记：留话与心跳结算不算互动，开场间隔只认
+      // 他真正在场的时间（用户轮次与开场）。
+      const lastTurn = history.find((row) => row.kind !== "note");
       const lastActivity = [
-        history[0]?.repliedAt,
-        history[0]?.createdAt,
+        lastTurn?.repliedAt,
+        lastTurn?.createdAt,
         openingRows[0]?.repliedAt,
         openingRows[0]?.createdAt,
       ]
@@ -2061,7 +2438,7 @@ export const Actions = {
       const [lastUserTurn] = await db
         .select()
         .from(schema.turns)
-        .where(ne(schema.turns.kind, "opening"))
+        .where(eq(schema.turns.kind, "turn"))
         .orderBy(desc(schema.turns.createdAt), desc(schema.turns.id))
         .limit(1);
       const awaitingReply =
@@ -2075,7 +2452,7 @@ export const Actions = {
         Date.now() - lastActivity.getTime() < OPENING_GAP &&
         (awaitingReply || !periodJumped(lastActivity, args))
       ) {
-        return { opening: null };
+        return { opening: null, letter: null };
       }
       // 新开场生成：此前在途的决策门核验过期作废，不串到开场后面。
       await expirePendingGateChecks(ctx).catch(() => {});
@@ -2115,6 +2492,13 @@ export const Actions = {
             ? lastInteractionLabel(lastActivity, args.timezone)
             : null,
         previousOpenings,
+        previousNotes,
+        // 等待期间心跳已结算过：开场只报重逢，不重复报等待。
+        absenceSettled: lastActivity
+          ? (await loadAbsenceEvents(ctx)).some(
+              (event) => event.settledAt > lastActivity.getTime(),
+            )
+          : false,
         desire: await desireForPrompt(ctx, args.timezone),
       });
       let dispatched = false;
@@ -2139,7 +2523,7 @@ export const Actions = {
           ? `${args.year}-${String(args.month).padStart(2, "0")}-${String(args.day).padStart(2, "0")}`
           : localDateKey(new Date(), args.timezone);
       await maybeDispatchDistillation(ctx, { timezone: args.timezone, todayKey }).catch(() => false);
-      return { opening: toOpening(updated ?? row) };
+      return { opening: toOpening(updated ?? row), letter: null };
     },
   }),
 
@@ -2312,6 +2696,401 @@ export const Actions = {
       const db = ctx.db<typeof schema>();
       const [row] = await db.select().from(schema.openings).where(eq(schema.openings.id, args.openingId)).limit(1);
       return { opening: row ? toOpening(row) : null };
+    },
+  }),
+
+  proactiveHeartbeat: defineAction({
+    description: `主动留话的服务端心跳（不在场档，平台定时每 30 分钟触发）：纯代码检查、零模型调用，便宜闸门先行——距上次真聊天（他发话的轮次，进门/刷新/开场不算）不到 30 分钟算在场、夜里静默、当日留话已满、冷却中、唤起间隔或每日唤起上限，任一成立直接结束；渴望离自我调节还远、背景无新信息、时段未变时也不唤起。只有可能开口时才唤起 Muse 的 agent 一趟（内在结算＋留言判断＋生成，saveProactiveNote 落库），不调背景原文、不跑决策门。返回判定与原因供验收，absentMinutes 按距上次聊天算，不带对话内容。`,
+    request: z.object({}),
+    response: z.object({
+      decision: z.enum(["gated", "woke"]),
+      reason: z.string(),
+      absentMinutes: z.number().nullable(),
+      desire: z.number(),
+      restraint: z.number(),
+      notesToday: z.number(),
+      wakesToday: z.number(),
+    }),
+    async handler(ctx) {
+      const now = Date.now();
+      const state = await loadProactiveState(ctx);
+      const desire = await desireForPrompt(ctx);
+      const timezone = state.timezone ?? desire.timezone ?? undefined;
+      const local = timezone ? localParts(new Date(now), timezone) : null;
+      const chatAt = await lastChatAt(ctx);
+      const notesToday = await notesTodayCount(ctx, timezone ?? null);
+      const background = await loadBackground(ctx);
+      const sharedSyncedAt = Number((await loadSetting(ctx, "shared_synced_at")) ?? 0) || null;
+      const backgroundSyncedAt =
+        Math.max(background.syncedAt ?? 0, sharedSyncedAt ?? 0) || null;
+      const decision = decideHeartbeat({
+        now,
+        lastChatAt: chatAt,
+        localHour: local?.hour ?? null,
+        localDateKey: local?.dateKey ?? null,
+        desire: desire.desire,
+        restraint: desire.restraint,
+        threshold: desire.threshold,
+        notesToday,
+        backgroundSyncedAt,
+        state,
+      });
+      const wakesToday =
+        local && state.wakeDayKey === local.dateKey ? state.wakeCount : 0;
+      const diagnostics = {
+        absentMinutes: chatAt === null ? null : Math.round((now - chatAt) / 60_000),
+        desire: Math.round(desire.desire),
+        restraint: Math.round(desire.restraint),
+        notesToday,
+        wakesToday,
+      };
+      if (!decision.wake) {
+        await saveProactiveState(ctx, { ...state, lastHeartbeatAt: now });
+        return { decision: "gated" as const, reason: decision.reason, ...diagnostics };
+      }
+      // 唤起：一趟调用结算＋判断＋生成。常驻核心与近况在提示
+      // 里，背景原文不调、决策门不跑；未读串原文与时间全带。
+      const db = ctx.db<typeof schema>();
+      const wakeId = `w${now.toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+      const { sections } = await loadArchive(ctx);
+      const memories = await db
+        .select()
+        .from(schema.memories)
+        .orderBy(asc(schema.memories.id))
+        .limit(MEMORY_LIMIT);
+      const tail = await db
+        .select()
+        .from(schema.turns)
+        .orderBy(desc(schema.turns.createdAt), desc(schema.turns.id))
+        .limit(6);
+      const thread = await openNoteThread(ctx);
+      const prompt = proactivePrompt({
+        wakeId,
+        history: tail.reverse().map((row) => ({
+          userText: row.userText,
+          segments: parseSegments(row.segments),
+          kind: row.kind,
+          at: row.createdAt,
+        })),
+        memories: memories.map((m) => m.text),
+        context: await loadPromptContext(ctx, sections, timezone),
+        archive: renderArchive(sections),
+        name: archiveName(sections),
+        time: {
+          hour: local?.hour ?? new Date(now).getUTCHours(),
+          minute: local?.minute ?? new Date(now).getUTCMinutes(),
+          timezone,
+        },
+        lastInteraction: chatAt ? lastInteractionLabel(new Date(chatAt), timezone) : null,
+        absentLabel: chatAt ? durationLabel(chatAt, now) : "一阵子",
+        unreadThread: thread
+          ? {
+              notes: thread.map((note) => ({
+                text: (parseSegments(note.segments) ?? []).map((seg) => seg.text).join(""),
+                atLabel: noteAtLabel(note.createdAt, timezone),
+              })),
+            }
+          : null,
+        backgroundNew:
+          backgroundSyncedAt !== null &&
+          (state.lastWakeBackgroundSyncedAt === null ||
+            backgroundSyncedAt > state.lastWakeBackgroundSyncedAt),
+        desire,
+      });
+      let dispatched = false;
+      try {
+        const result = await ctx.agent.spawnTask(prompt, {
+          expectsAction: "saveProactiveNote",
+          allowParallel: true,
+        });
+        dispatched = result.ok;
+      } catch {
+        dispatched = false;
+      }
+      await saveProactiveState(ctx, {
+        ...state,
+        lastHeartbeatAt: now,
+        lastWakeAt: now,
+        wakeDayKey: local?.dateKey ?? state.wakeDayKey,
+        wakeCount: wakesToday + 1,
+        pendingWakeId: dispatched ? wakeId : null,
+        pendingWakeAt: dispatched ? now : null,
+        lastWakeOutcome: dispatched ? state.lastWakeOutcome : "failed",
+        lastWakeBackgroundSyncedAt: backgroundSyncedAt,
+        lastWakePhase: local ? phaseOfHour(local.hour) : state.lastWakePhase,
+      });
+      return {
+        decision: dispatched ? ("woke" as const) : ("gated" as const),
+        reason: dispatched ? decision.reason : "dispatch-failed",
+        ...diagnostics,
+        wakesToday: wakesToday + 1,
+      };
+    },
+  }),
+
+  saveProactiveNote: defineAction({
+    description: `Muse 的 agent 用这个动作送回不在场唤起的结果：留话就带 segments（1～3 句，一句一个 { emotion, text }，emotion 取 ${EMOTIONS.join("、")} 之一），忍住不留就带 hold 为 true；两种都带结算字段（desireShift/restraintShift/pressureShift 小幅 −8〜8、defenseShift −3〜3、feeling 变了才填），结算入同一本账（不在场条目）。wakeId 认唤起、重试幂等。他已回来、夜里静默、条数已满或间隔未到时只结算不留言。旧留话不改不删，改口写在新话里。`,
+    request: z.object({
+      wakeId: z.string().min(1).max(64),
+      hold: z.boolean().optional(),
+      segments: z.array(segmentSchema).min(1).max(4).optional(),
+      ...desireSettlementFields,
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      noted: z.boolean(),
+      reason: z.string(),
+    }),
+    async handler(ctx, args) {
+      const now = Date.now();
+      const existing = (await loadAbsenceEvents(ctx)).find(
+        (event) => event.key === `absence:${args.wakeId}`,
+      );
+      if (existing)
+        return { ok: true, noted: existing.noteTurnId != null, reason: "duplicate" };
+      const state = await loadProactiveState(ctx);
+      // wakeId 里带唤起时刻：任务迟到两小时内仍认，过期作废。
+      const wakeMs = Number.parseInt(args.wakeId.slice(1).split("-")[0] ?? "", 36);
+      if (!Number.isFinite(wakeMs) || now - wakeMs > 2 * 60 * 60_000)
+        return { ok: false, noted: false, reason: "stale-wake" };
+      const timezone = state.timezone ?? undefined;
+      const local = timezone ? localParts(new Date(now), timezone) : null;
+      // 落库复核认「唤起后他回来没」：进门/翻留话（lastSeenAt）
+      // 或开口说话（上次聊天轮次）任一在唤起之后，都只结算。
+      const chatAt = await lastChatAt(ctx);
+      const seenAt = Math.max(state.lastSeenAt ?? 0, chatAt ?? 0) || null;
+      const segments = args.hold || !args.segments ? [] : normalize(args.segments);
+      const allowed =
+        segments.length > 0
+          ? noteAllowed({
+              now,
+              lastSeenAt: seenAt,
+              wakeAt: wakeMs,
+              localHour: local?.hour ?? null,
+              notesToday: await notesTodayCount(ctx, timezone ?? null),
+              lastNoteAt: state.lastNoteAt,
+            })
+          : { allowed: false, reason: args.hold ? "held" : "no-segments" };
+      let noteTurnId: number | null = null;
+      if (allowed.allowed) {
+        const db = ctx.db<typeof schema>();
+        const thread = await openNoteThread(ctx);
+        const bubbles: Bubble[] = [{ seq: 1, moreComing: false, segments }];
+        const [row] = await db
+          .insert(schema.turns)
+          .values({
+            kind: "note",
+            userText: "",
+            createdAt: new Date(now),
+            dispatched: 1,
+            segments: JSON.stringify(segments),
+            bubbles: JSON.stringify(bubbles),
+            moreComing: 0,
+            repliedAt: new Date(now),
+            threadId: thread?.[0]?.threadId ?? null,
+            noteEmotion: segments.at(-1)?.emotion ?? "neutral",
+          })
+          .returning();
+        if (!row) throw new Error("留话没能保存下来");
+        noteTurnId = row.id;
+        if (!thread)
+          await db
+            .update(schema.turns)
+            .set({ threadId: row.id })
+            .where(eq(schema.turns.id, row.id));
+      }
+      const event = await settleAbsence(ctx, args, args.wakeId, noteTurnId);
+      const snapshot = {
+        desire: event.snapshot.desire,
+        restraint: event.snapshot.restraint,
+      };
+      const fresh = await loadProactiveState(ctx);
+      await saveProactiveState(ctx, {
+        ...fresh,
+        pendingWakeId: fresh.pendingWakeId === args.wakeId ? null : fresh.pendingWakeId,
+        pendingWakeAt: fresh.pendingWakeId === args.wakeId ? null : fresh.pendingWakeAt,
+        lastWakeOutcome: noteTurnId !== null ? "noted" : "held",
+        lastWakeSnapshot: snapshot,
+        ...(noteTurnId !== null
+          ? { lastNoteAt: now, lastNoteSnapshot: snapshot }
+          : {}),
+      });
+      return { ok: true, noted: noteTurnId !== null, reason: allowed.reason };
+    },
+  }),
+
+  markNoteRead: defineAction({
+    description: `他翻到一条留话读过时调用：落已读时刻；整串都读完就闭合进历史，读过没回的冷却拉长（下一串至少隔天，他回话即清），提炼检查点在闭合时查一次。返回还没闭合的串（闭合后为 null）。`,
+    request: z.object({
+      turnId: z.number().int().min(1),
+      hour: localTimeFields.hour.optional(),
+      minute: localTimeFields.minute.optional(),
+      year: localTimeFields.year,
+      month: localTimeFields.month,
+      day: localTimeFields.day,
+      weekday: localTimeFields.weekday,
+      timezone: localTimeFields.timezone,
+    }),
+    response: z.object({ letter: letterSchema.nullable(), closed: z.boolean() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await touchPresence(ctx, args.timezone);
+      const [note] = await db
+        .select()
+        .from(schema.turns)
+        .where(and(eq(schema.turns.id, args.turnId), eq(schema.turns.kind, "note")))
+        .limit(1);
+      if (!note) return { letter: null, closed: false };
+      if (!note.readAt)
+        await db
+          .update(schema.turns)
+          .set({ readAt: new Date() })
+          .where(eq(schema.turns.id, note.id));
+      const thread = await openNoteThread(ctx);
+      if (!thread) {
+        const unanswered = await unansweredNoteThread(ctx);
+        return { letter: unanswered ? toLetter(unanswered) : null, closed: true };
+      }
+      const allRead = thread.every(
+        (row) => row.readAt !== null || row.id === note.id,
+      );
+      if (!allRead) return { letter: toLetter(thread), closed: false };
+      await closeNoteThread(ctx, thread);
+      const state = await loadProactiveState(ctx);
+      await saveProactiveState(ctx, {
+        ...state,
+        cooldownUntil: nextLocalMidnight(Date.now(), args.timezone ?? state.timezone),
+      });
+      const todayKey =
+        args.year && args.month && args.day
+          ? `${args.year}-${String(args.month).padStart(2, "0")}-${String(args.day).padStart(2, "0")}`
+          : localDateKey(new Date(), args.timezone);
+      await maybeDispatchDistillation(ctx, { timezone: args.timezone, todayKey }).catch(
+        () => false,
+      );
+      // 闭合了但他还没回话：信件呈现留着，他再回来字幕还在。
+      const unanswered = await unansweredNoteThread(ctx);
+      return { letter: unanswered ? toLetter(unanswered) : null, closed: true };
+    },
+  }),
+
+  startInitiation: defineAction({
+    description: `在场主动发起（心跳在场档）：页面本地检查全过（他沉默够久、没在输入/说话、${character.name}没在生成/播放、渴望超过自我调节）才调用；服务端复核比较线、沉默时长、发起冷却与未读留话优先，成立就现生成一段当面先开口的话（走开场通路逐句播放），不成立返回 opening 为 null。一段沉默至多一次由页面记，发起后冷却由服务端记。`,
+    request: z.object(localTimeFields),
+    response: z.object({ opening: openingSchema.nullable() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await touchPresence(ctx, args.timezone);
+      const state = await loadProactiveState(ctx);
+      const now = Date.now();
+      if (await unansweredNoteThread(ctx)) return { opening: null };
+      if (
+        state.lastInitiationAt !== null &&
+        now - state.lastInitiationAt < INITIATION_COOLDOWN_MS
+      )
+        return { opening: null };
+      const desire = await desireForPrompt(ctx, args.timezone);
+      if (desire.desire <= desire.restraint) return { opening: null };
+      const [lastUser] = await db
+        .select({ createdAt: schema.turns.createdAt })
+        .from(schema.turns)
+        .where(eq(schema.turns.kind, "turn"))
+        .orderBy(desc(schema.turns.createdAt), desc(schema.turns.id))
+        .limit(1);
+      const [lastOpening] = await db
+        .select()
+        .from(schema.openings)
+        .orderBy(desc(schema.openings.id))
+        .limit(1);
+      const lastActivity = Math.max(
+        lastUser?.createdAt.getTime() ?? 0,
+        lastOpening?.repliedAt?.getTime() ?? lastOpening?.createdAt.getTime() ?? 0,
+      );
+      if (lastActivity && now - lastActivity < PRESENCE_SILENCE_MS)
+        return { opening: null };
+      if (lastOpening && !lastOpening.segments && lastOpening.dispatched === 1)
+        return { opening: null };
+      const [row] = await db
+        .insert(schema.openings)
+        .values({
+          createdAt: new Date(),
+          localHour: args.hour,
+          localMinute: args.minute,
+          timezone: args.timezone ?? null,
+        })
+        .returning();
+      if (!row) throw new Error("发起没能开始");
+      const { sections } = await loadArchive(ctx);
+      const memories = await db
+        .select()
+        .from(schema.memories)
+        .orderBy(asc(schema.memories.id))
+        .limit(MEMORY_LIMIT);
+      const openingRows = await db
+        .select()
+        .from(schema.openings)
+        .orderBy(desc(schema.openings.id))
+        .limit(6);
+      const previousOpenings = openingRows
+        .filter((o) => o.segments)
+        .slice(0, 3)
+        .map((o) => (parseSegments(o.segments) ?? []).map((seg) => seg.text).join(""));
+      const recentNotes = await db
+        .select()
+        .from(schema.turns)
+        .where(eq(schema.turns.kind, "note"))
+        .orderBy(desc(schema.turns.createdAt), desc(schema.turns.id))
+        .limit(3);
+      const resident = await residentHistory(ctx, { timezone: args.timezone });
+      const prompt = openingPrompt({
+        openingId: row.id,
+        initiation: true,
+        history: toHistoryEntries(resident),
+        memories: memories.map((m) => m.text),
+        context: await loadPromptContext(ctx, sections, args.timezone),
+        archive: renderArchive(sections),
+        name: archiveName(sections),
+        time: {
+          hour: args.hour,
+          minute: args.minute,
+          year: args.year,
+          month: args.month,
+          day: args.day,
+          weekday: args.weekday,
+          timezone: args.timezone,
+        },
+        lastInteraction: lastActivity
+          ? lastInteractionLabel(new Date(lastActivity), args.timezone)
+          : null,
+        previousOpenings,
+        previousNotes: recentNotes.map((note) =>
+          (parseSegments(note.segments) ?? []).map((seg) => seg.text).join(""),
+        ),
+        desire,
+      });
+      let dispatched = false;
+      let error: string | null = null;
+      try {
+        const result = await ctx.agent.spawnTask(prompt, {
+          expectsAction: "saveOpening",
+          allowParallel: true,
+        });
+        dispatched = result.ok;
+        if (!result.ok) error = pack.dispatchFailed;
+      } catch (e) {
+        error = errorText(e);
+      }
+      const [updated] = await db
+        .update(schema.openings)
+        .set({ dispatched: dispatched ? 1 : 0, error })
+        .where(eq(schema.openings.id, row.id))
+        .returning();
+      if (dispatched)
+        await saveProactiveState(ctx, {
+          ...(await loadProactiveState(ctx)),
+          lastInitiationAt: now,
+        });
+      return { opening: dispatched ? toOpening(updated ?? row) : null };
     },
   }),
 
@@ -3471,6 +4250,24 @@ export const Actions = {
         );
       const [first, ...rest] = statements;
       if (first) await db.batch([first, ...rest]);
+      // 删的是留话：它那笔不在场结算条目一并清（与删开场同
+      // 口径），心跳状态的上一条留话时刻按剩余留话重算。
+      if (turn.kind === "note") {
+        const events = await loadAbsenceEvents(ctx);
+        const kept = events.filter((event) => event.noteTurnId !== turn.id);
+        if (kept.length !== events.length) await saveAbsenceEvents(ctx, kept);
+        const [lastNote] = await db
+          .select({ createdAt: schema.turns.createdAt })
+          .from(schema.turns)
+          .where(eq(schema.turns.kind, "note"))
+          .orderBy(desc(schema.turns.createdAt), desc(schema.turns.id))
+          .limit(1);
+        const state = await loadProactiveState(ctx);
+        await saveProactiveState(ctx, {
+          ...state,
+          lastNoteAt: lastNote?.createdAt.getTime() ?? null,
+        });
+      }
       // 这一轮的结算流水已随记录删除：重放剩余流水，账目与
       // 感受回退到没有这一轮的样子，缓存与后续快照一并改写。
       await replayDesireLedger(ctx, ledger.opening);
@@ -3602,6 +4399,11 @@ export const Actions = {
               ]),
             ),
           db.delete(schema.settings).where(eq(schema.settings.key, "voice_timings")),
+          // 主动留话随聊天记录一起清：心跳状态与不在场结算条
+          // 目一并清，账回初始（上面已重置期初与缓存）。
+          db
+            .delete(schema.settings)
+            .where(inArray(schema.settings.key, ["proactive_state", "absence_events"])),
           db
             .insert(schema.settings)
             .values({ key: "desire_state", value: initialJson })

@@ -68,7 +68,14 @@ export function Skin() {
   // 气泡渐隐的阶段：说话/等待/语音还没播完时全亮（active，
   // 停留计时不起算），说完停留（holding，气泡停满 5 秒再
   // 2 秒渐隐，Stage 计时），表情转平静（resting），走完后
-  // 平静（calm，点舞台可唤回重读）。
+  // 平静（calm，点舞台可唤回重读）。留话呈现走同一套阶段，
+  // 只是气泡停留略长（Stage 按留话用重读档），点播语音时
+  // voiceActive 让它回到 active、播完重新停留。
+  // 面板开着报给对话核心：在场档检查认它，他在看面板不发起。
+  useEffect(() => {
+    talk.notePanelOpen(panel !== null);
+  }, [panel]);
+
   const bubblePhase: BubblePhase =
     state.mood !== "idle" || state.waitingFor !== null || state.voiceActive
       ? "active"
@@ -142,6 +149,9 @@ export function Skin() {
         userBubbles={state.userBubbles}
         notice={state.notice}
         phase={bubblePhase}
+        letter={state.letter}
+        onFlipLetter={(direction) => talk.flipLetter(direction)}
+        onPlayLetter={() => talk.playLetterVoice()}
       />
       <Composer state={state} />
 

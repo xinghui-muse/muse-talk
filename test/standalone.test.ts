@@ -1660,3 +1660,159 @@ describe("决策门", () => {
     assert.equal(mirror.gatePending, false);
   });
 });
+
+// ---- 主动聊（docs/PROACTIVE-CHAT.md 验收）----
+// 构造数据 + 假 agent 派发：便宜闸门零唤起、过线派发、未读串
+// 不重复生成开场、模拟几小时不在场调用与条数不超上限。时区选
+// 一个此刻约 14 点的 Etc/GMT 偏移，避开夜里静默，不碰真实数据。
+import {
+  decideHeartbeat,
+  emptyProactiveState,
+  NOTES_PER_DAY,
+  WAKES_PER_DAY,
+} from "../server/src/proactive";
+
+function afternoonTimezone(): string {
+  const utcHour = new Date().getUTCHours();
+  const offset = 14 - utcHour; // 本地 = UTC + offset
+  // Etc/GMT 符号反着：Etc/GMT-8 表示 UTC+8。
+  return offset === 0 ? "UTC" : `Etc/GMT${offset > 0 ? "-" : "+"}${Math.abs(offset)}`;
+}
+
+function seedProactive(
+  space: ReturnType<typeof makeSpace>,
+  opts: {
+    desire: number;
+    restraint: number;
+    /** 距上次真聊天（他发话的轮次）多少分钟——在场判定认它。 */
+    absentMinutes: number;
+    /** 距上次进门多少分钟；缺省同上次聊天。进门不算聊天。 */
+    seenMinutesAgo?: number;
+  },
+) {
+  const now = Date.now();
+  const tz = afternoonTimezone();
+  const set = (key: string, value: unknown) =>
+    space.sqlite
+      .prepare("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
+      .run(key, JSON.stringify(value));
+  set("desire_state", {
+    desire: opts.desire, threshold: 95, restraint: opts.restraint, afterglow: 0,
+    pressure: 20, defense: 85, cooldownUntil: null, feeling: "", feelingAt: null,
+    lastSettledAt: now, lastSettledTurnId: null, lastSettledKey: null,
+    dayKey: null, dayAccumulated: 0, dayRelieved: 0, dayPressureUp: 0,
+    dayPressureDown: 0, dayDefenseUp: 0, dayDefenseDown: 0,
+    loadSettledAt: now, timezone: tz,
+  });
+  set("proactive_state", {
+    ...emptyProactiveState(),
+    lastSeenAt: now - (opts.seenMinutesAgo ?? opts.absentMinutes) * 60_000,
+    timezone: tz,
+  });
+  // 上次真聊天：他发话的一轮，absentMinutes 之前。
+  space.insertTurn(
+    new Date(now - opts.absentMinutes * 60_000),
+    "我先去忙了",
+    "嗯，去吧。",
+  );
+}
+
+describe("主动聊心跳", () => {
+  test("便宜闸门命中零唤起：在场、离比较线还远", async () => {
+    const present = makeSpace();
+    seedProactive(present, { desire: 90, restraint: 30, absentMinutes: 5 });
+    const r1 = await present.invoke("proactiveHeartbeat", {});
+    assert.equal(r1.decision, "gated");
+    assert.equal(r1.reason, "present");
+    assert.equal(present.dispatches.length, 0);
+
+    const far = makeSpace();
+    seedProactive(far, { desire: 10, restraint: 90, absentMinutes: 180 });
+    const r2 = await far.invoke("proactiveHeartbeat", {});
+    assert.equal(r2.decision, "gated");
+    assert.equal(r2.reason, "far-from-line");
+    assert.equal(far.dispatches.length, 0);
+  });
+
+  test("过线派发一趟，紧接着的心跳不重复唤起；留话后未读串挡住新开场", async () => {
+    const space = makeSpace();
+    seedProactive(space, { desire: 85, restraint: 40, absentMinutes: 180 });
+    const r = await space.invoke("proactiveHeartbeat", {});
+    assert.equal(r.decision, "woke");
+    assert.equal(space.dispatches.length, 1);
+    assert.equal(space.dispatches[0]?.expectsAction, "saveProactiveNote");
+
+    const again = await space.invoke("proactiveHeartbeat", {});
+    assert.equal(again.decision, "gated");
+    assert.equal(space.dispatches.length, 1, "在飞/间隔闸门不重复唤起");
+
+    const wakeId = space.dispatches[0]?.prompt.match(/"wakeId":\s*"([^"]+)"/)?.[1];
+    assert.ok(wakeId, "提示里带 wakeId");
+    const saved = await space.invoke("saveProactiveNote", {
+      wakeId,
+      segments: [{ emotion: "neutral", text: "温室里安静下来了，你回来时这句话还在这儿。" }],
+    });
+    assert.equal(saved.noted, true);
+
+    // 他回来：呈现未读留话串，不生成新开场、不再派发。
+    const opened = await space.invoke("startOpening", openingArgs());
+    assert.equal(opened.opening, null);
+    assert.equal(opened.letter?.notes.length, 1);
+    assert.equal(space.dispatches.length, 1, "未读串不重复生成开场");
+  });
+
+  test("最近进过页面但上次聊天已超 30 分钟：心跳不被 present 挡", async () => {
+    const space = makeSpace();
+    // 1 分钟前进过页面（lastSeenAt 刚刷新），上次真聊天在 3 小时前。
+    seedProactive(space, {
+      desire: 85,
+      restraint: 40,
+      absentMinutes: 180,
+      seenMinutesAgo: 1,
+    });
+    const r = await space.invoke("proactiveHeartbeat", {});
+    assert.equal(r.decision, "woke", "进门不算聊天，不挡心跳");
+    assert.ok(
+      Math.abs(r.absentMinutes - 180) <= 1,
+      `absentMinutes 按上次聊天算（${r.absentMinutes}）`,
+    );
+    assert.equal(space.dispatches.length, 1);
+  });
+
+  test("模拟 12 小时不在场：心跳每 30 分钟，唤起与留话都被上限封住", () => {
+    const state = emptyProactiveState();
+    const start = Date.UTC(2026, 0, 5, 8, 0, 0);
+    const lastChatAt = start - 60 * 60_000;
+    let wakes = 0;
+    let notes = 0;
+    for (let i = 0; i <= 24; i++) {
+      const now = start + i * 30 * 60_000;
+      const hour = new Date(now).getUTCHours();
+      const decision = decideHeartbeat({
+        now,
+        lastChatAt,
+        localHour: hour,
+        localDateKey: "2026-01-05",
+        desire: 90,
+        restraint: 40,
+        threshold: 95,
+        notesToday: notes,
+        backgroundSyncedAt: null,
+        state,
+      });
+      if (!decision.wake) continue;
+      wakes++;
+      state.lastWakeAt = now;
+      state.wakeDayKey = "2026-01-05";
+      state.wakeCount = wakes;
+      state.lastWakeOutcome = "noted";
+      state.lastWakeSnapshot = { desire: 90, restraint: 40 };
+      notes++;
+      state.lastNoteAt = now;
+      state.lastNoteSnapshot = { desire: 90, restraint: 40 };
+    }
+    assert.ok(wakes > 0, "过线时确实唤起");
+    assert.ok(wakes <= WAKES_PER_DAY, `唤起 ${wakes} 不超每日上限 ${WAKES_PER_DAY}`);
+    assert.ok(notes <= NOTES_PER_DAY, `留话 ${notes} 不超每日上限 ${NOTES_PER_DAY}`);
+  });
+});

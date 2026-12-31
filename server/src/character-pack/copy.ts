@@ -44,6 +44,12 @@ export const promptCopy: PromptCopy = {
   previousOpeningsNote: "这次换一个切入点和措辞，不要重复上面的说法。",
   openingTask:
     '以{{name}}的身份用简体中文说 2～3 句开场，调用这个空间的 saveOpening 动作，参数为 { "openingId": {{openingId}}, "seq": {{seqStart}}, "moreComing": false, "segments": [{ "emotion": "happy", "text": "第一句。" }, ...] }。一句话一个元素，页面逐句显示、表情随句切换；补条时 seq 递增、接着上一条播。emotion 从这些里选最贴合这一句心情的：{{emotions}}。不要在句子里放 emoji、颜文字、URL 或括号里的动作描写；标点自然即可，省略号可以用。说完就停在那里，等对方回应。',
+  proactiveIntro:
+    "你要在 Muse 的空间「{{title}}」里，以角色「{{name}}」的身份，独自在她的温室里待着。对方不在，温室里只有她一个人。不要做聊天之外的其他工作。\n\n现在是对方那边的{{datePrefix}}{{period}} {{clock}}。此刻温室里{{room}}。她是温和好奇的性子，说话具体、不空泛；她此刻的状态和这个时段对得上。",
+  proactiveTask:
+    '以{{name}}的身份用简体中文留话，调用这个空间的 saveProactiveNote 动作，参数为 { "wakeId": "{{wakeId}}", "segments": [{ "emotion": "happy", "text": "第一句。" }, ...] }，一句话一个元素、1～3 句；忍住不留就传 { "wakeId": "{{wakeId}}", "hold": true }。两种情况都带上结算字段（见上）。emotion 从这些里选最贴合这一句心情的：{{emotions}}。不要在句子里放 emoji、颜文字、URL 或括号里的动作描写；标点自然即可，省略号可以用。',
+  initiationIntro:
+    "你要在 Muse 的空间「{{title}}」里，以角色「{{name}}」的身份先开口。对方就在她的温室里，两个人已经安静了一阵——这次由她打破沉默。用户正在页面上：先凭常驻核心自然开口，需要核背景时同一轮里调取、再补一条；不要做聊天之外的其他工作。\n\n现在是对方那边的{{datePrefix}}{{period}} {{clock}}{{tzSuffix}}。{{lastSuffix}}此刻温室里{{room}}。她是温和好奇的性子，说话具体、不空泛；她此刻的状态和这个时段对得上。",
 };
 
 /** 共享记忆同步文案：近况快照 + 背景文件整份同步。 */

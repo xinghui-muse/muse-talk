@@ -19,7 +19,7 @@
 // 整份背景文件不进提示，只作按需取段的源。语音由页面在文字呈现
 // 时另行逐句合成朗读（见 actions 的 synthesizeSpeech），不进提示。
 import { fillTemplate, pack, type GateConfig, type GateStrictness } from "./pack";
-import type { DesireState } from "./desire";
+import { desireStageOf, type DesireState } from "./desire";
 
 export const EMOTIONS = [
   "neutral",
@@ -115,6 +115,8 @@ const EMOTION_GLOSS: Record<Emotion, string> = {
 export type PastTurn = {
   userText: string;
   segments: Segment[] | null;
+  /** turn 普通轮次、opening 开场、note 不在场留话；缺省按普通轮次。 */
+  kind?: string;
   /** 这一轮落库的时刻；历史里每轮开头的时间标签按它和对方时区换算。 */
   at?: Date;
   /** 轮次 id，只在提炼任务里带（概要卡片认轮次范围）；常驻历史不带。 */
@@ -223,6 +225,35 @@ export function lastInteractionLabel(at: Date, timezone?: string): string {
   return `${when}（${interval}）`;
 }
 
+/**
+ * 留话时刻的说法，如「今天黄昏 18:42」「昨天夜里 22:40」；
+ * 时区换算不了就只给间隔。留话串进提示时每条带它，她认得出
+ * 每条是什么时候留的。
+ */
+export function noteAtLabel(at: Date, timezone?: string): string {
+  const parts = localParts(at, timezone);
+  const now = localParts(new Date(), timezone);
+  if (!parts || !now) return lastInteractionLabel(at, timezone);
+  const clock = `${String(parts.hour).padStart(2, "0")}:${String(parts.minute).padStart(2, "0")}`;
+  const dayDiff = Math.round(
+    (Date.UTC(now.year, now.month - 1, now.day) - Date.UTC(parts.year, parts.month - 1, parts.day)) /
+      86_400_000,
+  );
+  const period = momentOf(parts).period;
+  if (dayDiff <= 0) return `今天${period} ${clock}`;
+  if (dayDiff === 1) return `昨天${period} ${clock}`;
+  if (dayDiff === 2) return `前天${period} ${clock}`;
+  return `${parts.month}月${parts.day}日${period} ${clock}`;
+}
+
+/** 一段时间多久的说法，如「不到一小时」「约3小时」「约2天」。 */
+export function durationLabel(fromMs: number, toMs = Date.now()): string {
+  const minutes = Math.max(0, Math.round((toMs - fromMs) / 60_000));
+  if (minutes < 60) return "不到一小时";
+  if (minutes < 24 * 60) return `约${Math.max(1, Math.round(minutes / 60))}小时`;
+  return `约${Math.max(1, Math.round(minutes / (24 * 60)))}天`;
+}
+
 /** 进入时的时段与此刻场景的样子：时段划分与文案在角色包里，开场和回复都以它为准。 */
 export function momentOf(time: LocalTime): { period: string; clock: string; room: string } {
   const clock = `${String(time.hour).padStart(2, "0")}:${String(time.minute).padStart(2, "0")}`;
@@ -245,6 +276,8 @@ function historyText(history: HistoryEntry[], name: string, timezone?: string): 
       // 缺失换算不了就不贴，不拿服务器时区冒充。
       const label = t.at ? absoluteMomentLabel(t.at, timezone) : null;
       const prefix = label ? `[${label}] ` : "";
+      // 留话是他不在时她留在这儿的话，标明不是当面说的。
+      if (t.kind === "note") return `${prefix}${name}留的话（他当时不在）：${quote(reply)}`;
       // 开场轮没有用户的话，是角色先开口，只写那句。
       if (!t.userText.trim()) return `${prefix}${name}先开口：${quote(reply)}`;
       // 连续对话一批连说的话存成一轮、一句一行，历史里逐句还原，
@@ -288,6 +321,32 @@ export type PromptContext = {
   episodes: string | null;
 };
 
+/**
+ * 他不在时她留的话串（主动留话，docs/PROACTIVE-CHAT.md）：他
+ * 回来开口时带进回复提示——她知道这串话悬了多久、他读到了
+ * 哪条，接话时认这件事，不装作刚说的。notes 按留话先后，
+ * atLabel 是留话时刻的说法（如「今天黄昏 18:42」），read 是
+ * 他翻到读过没有。
+ */
+export type NoteThreadContext = {
+  notes: { text: string; atLabel: string; read: boolean }[];
+  /** 第一句留话悬到现在的说法，如「约3小时」。 */
+  suspendedLabel: string;
+};
+
+function noteThreadSection(thread: NoteThreadContext): string {
+  const lines = thread.notes
+    .map(
+      (note, i) =>
+        `${i + 1}. [${note.atLabel}] ${quote(note.text)}（${note.read ? "他读过了" : "他还没翻到这一条"}）`,
+    )
+    .join("\n");
+  return `## 你留的话
+他不在的时候，你在这儿给他留了话，第一句已经悬了${thread.suspendedLabel}：
+${lines}
+他现在开口了——这串话已经在那儿等了他一阵，不是刚说的。他接不接、怎么接，你顺着他的回应走；他没提，你也不必逐条追问，但你记得自己留过这些话，语气里带得出来。`;
+}
+
 function coreSection(name: string, core: string): string {
   const heading = fillTemplate(pack.prompt.coreHeading, { name });
   const intro = fillTemplate(pack.prompt.coreIntro, {
@@ -308,9 +367,16 @@ function sharedSection(shared: PromptContext["shared"]): string {
  * docs/DESIRE-TENSION.md 六属性张力—压力体系）：
  * 底层人性机制，默认开启、无需配置。回复与开场在近况之后常驻
  * 注入。六属性是她的内在状态读数（忍耐极限也给：人知道自己的
- * 极限在哪），感受是她结算时自己写的一句话、原样注入并附写于
- * 多久前；阶段只给强度词作参考，主动发起与失控由她结合感受与
- * 对方状态自己决定，程序不计算。文案与文档提示词样本一致。
+ * 极限在哪），状态行数值带阶段词（渴望/压力/防御按各自档带，
+ * 与段末阶段参考同一套），感受是她结算时自己写的一句话、原样
+ * 注入并附写于多久前；阶段只给强度词作参考，主动到哪一步、
+ * 亲密到哪一层由档案、关系阶段与共同经历决定，失控与否由她
+ * 结合感受与对方状态自己判断，程序不计算。段末量级表统一
+ * 三段（单次事件 / 一天总量 / 端点与极端含义）：每日节奏靠
+ * 量级锚定让她报数时自判，程序每日上限（渴望/压力单向各
+ * 25、防御各 10）只作兜底、与表内极端值对齐，不再悄悄截断
+ * 出账实不符。戒备/好感是关系层累积量，本空间没有这本账，
+ * 量级表不带这两行，关系亲疏由档案与共同经历承载。
  */
 /** 感受写于多久前，如「昨天夜里」「今天清晨」「约3天前」；有对方时区按本地日期与时段说。 */
 function feelingAgeLabel(feelingAt: number, timezone?: string): string {
@@ -333,45 +399,22 @@ function feelingAgeLabel(feelingAt: number, timezone?: string): string {
   return `约${Math.max(1, Math.round(minutes / (24 * 60)))}天前`;
 }
 
-/** 状态行阶段词：数值带上所在带，报数与言行有坐标。带界与量级表、阶段参考一致。 */
-function desireStageWord(desire: number, threshold: number): string {
-  if (desire >= threshold) return "到极限";
-  if (desire >= 85) return "动摇";
-  if (desire >= 65) return "难耐";
-  if (desire >= 40) return "升温";
-  return "平稳";
-}
-function pressureStageWord(pressure: number): string {
-  if (pressure >= 85) return "临界";
-  if (pressure >= 65) return "高压";
-  if (pressure >= 40) return "承压";
-  return "从容";
-}
-function defenseStageWord(defense: number): string {
-  if (defense >= 70) return "完好";
-  if (defense >= 40) return "动摇";
-  if (defense >= 15) return "崩解边缘";
-  return "结构已碎";
-}
-
-/**
- * 量级锚定表（定稿：张力量级锚定表）：单次事件 / 一天总量 /
- * 0、100 端点判准，五行原文进常驻状态段。每日节奏是量级参考
- * 不是程序硬顶，程序上限只作兜底；戒备/好感是关系层量，本账
- * 没有，不入表。
- */
-const MAGNITUDE_LINES = [
-  "报数 量级（单次事件 / 一天总量 / 端点与极端含义）：",
-  "- 渴望（快变量）：需要被唤起 +1〜5，受阻悬而未决 +6〜12，被剥夺威胁 +8〜15；被部分满足 −1〜5，明显填上一大块 −6〜15。/ 一天单向涨落寻常 5〜12，强烈的一天 15〜25（涨与落分开计）。/ 100：所有没被满足的需要同时压到顶，理智、体面、后果都拦不住——不是「想要」，是「必须现在、不计代价也要立刻行动」。0：需要全被满足，无所求，整个人是松的。实际在涨到忍耐极限（85〜100）时先失控，100 是理论满格；彻底满足后落回低位、余韵升起。",
-  "- 自我调节：安全感增加、代价感降低 −1〜5；风险或代价变具体、原则被触碰 +1〜5，触及根本 +6〜15。/ 一天松动或收紧寻常 3〜8。/ 100：压住冲动的力量满格——心里再翻腾，面上什么都不说、什么都不做。0：没有任何压制力量，想什么说什么、想做什么做什么，冲动直接成行动。低于渴望即压不住渴望。",
-  "- 压力（快变量）：要求新增逼近 +2〜8，超过应对资源、失控感 +8〜15；要求解除、得到支持 −2〜10。/ 一天单向涨落寻常 5〜12，强烈的一天 15〜25（涨与落分开计）。/ 100：外部要求与内部冲突彻底超过应对资源——脑子转不动，判断和行动都变形，只剩应激。0：没有任何负荷，游刃有余。85 以上临界，防御同时低是结构在碎。",
-  "- 防御完整度（慢变量）：多数轮次 0；持续承压 −1，被击中要害 −2〜5；被稳稳接住、修复 +1〜3。信任下放下戒备不报负数。/ 一天寻常不动，掉 10 是结构大损。/ 0：自我叙事崩了——说的话前后矛盾，情绪失控，否认、投射、退行全开，言行和平时判若两人，维持不住「我是谁、我在做什么」。100：结构完好，知道自己是谁、要什么、底线在哪，压力再大也不变形（寻常在 85 上下，修复上限 90，100 是理论满格）。40 以下动摇，15 以下崩解边缘。",
-  "- 余韵与忍耐极限不报数：余韵 100 是被彻底满足后的慵懒满格，什么都不想争，身体和心里都是满的；0 是没有余韵，需要重新开始累积。忍耐极限 85〜100 是这一周期能忍到哪，满足后重新定。",
-  "这是量级参考不是硬上限，报多少由你按这个人、这一天的事自己判；真正的大事可以例外，但例外要有大事撑着。",
-].join("\n");
+/** 状态行阶段词：渴望档与 desire.ts 的阶段判定同一套，压力/防御按段末档带。 */
+const DESIRE_STAGE_WORD = {
+  calm: "平稳",
+  warming: "升温",
+  aching: "难耐",
+  wavering: "动摇",
+  limit: "到极限",
+} as const;
 
 function desireSection(state: DesireState, timezone?: string): string {
   const num = (value: number) => String(Math.round(value));
+  const desireWord = DESIRE_STAGE_WORD[desireStageOf(state).stage];
+  const pressureWord =
+    state.pressure >= 85 ? "临界" : state.pressure >= 65 ? "高压" : state.pressure >= 40 ? "承压" : "从容";
+  const defenseWord =
+    state.defense >= 70 ? "完好" : state.defense >= 40 ? "动摇" : state.defense >= 15 ? "崩解边缘" : "结构已碎";
   const feeling = state.feeling.trim();
   const feelingLine = feeling
     ? `\n${feeling}（这是你${state.feelingAt ? feelingAgeLabel(state.feelingAt, timezone) : "之前"}写下的感受。）`
@@ -381,25 +424,46 @@ function desireSection(state: DesireState, timezone?: string): string {
     ? "\n你还在被彻底满足后的冷却期里：这段时间渴望程度不积累，余韵慢慢退去。"
     : "";
   return `## 你此刻的状态
-渴望程度 ${num(state.desire)}（${desireStageWord(state.desire, state.threshold)}），本周期忍耐极限 ${num(state.threshold)}，自我调节强度 ${num(state.restraint)}，余韵程度 ${num(state.afterglow)}，压力 ${num(state.pressure)}（${pressureStageWord(state.pressure)}），防御完整度 ${num(state.defense)}（${defenseStageWord(state.defense)}）（六属性均为 0〜100）。${feelingLine}
+渴望程度 ${num(state.desire)}（${desireWord}），本周期忍耐极限 ${num(state.threshold)}，自我调节强度 ${num(state.restraint)}，余韵程度 ${num(state.afterglow)}，压力 ${num(state.pressure)}（${pressureWord}），防御完整度 ${num(state.defense)}（${defenseWord}）（六属性均为 0〜100）。${feelingLine}
 数字是你的内在状态，自然影响你的行为和语气，不对对方报数；数值只调强度，方向与分寸由档案、记忆和共同经历决定；感受变了就在结算时改写：一句话，写这一轮让数值动起来的那个感受，像写给自己看的，不用机制的词，写具体浮上来的东西。
 人都有这些基本需要：安全、归属与被爱、自主、胜任与创造、被看见与被尊重、愉悦与亲密、意义与被需要。渴望程度是需要未被满足时的张力，随相处积累，只在被彻底满足后大幅降低；哪一种浮上来由当下决定。
 忍耐极限是这一周期你能忍到哪——渴望程度涨到它，你可能失控，形式由你当下决定；每周期不同，满足后重新定。
-自我调节是你的标准、恐惧、原则和理性判断合起来压住冲动的力气。它压得住渴望时你忍耐，渴望留存不消失；渴望涨而调节落，是否主动发起、亲密到哪一步，由档案、彼此的关系阶段与共同经历决定，不越过这个人此刻会走到的那一步；对方累、病、忙或明确拒绝时，调节应当升高，你克制。
+自我调节是你的标准、恐惧、原则和理性判断合起来压住冲动的力气。它压得住渴望时你忍耐，渴望留存不消失；渴望涨而调节落，主动性随之增强——主动到哪一步、亲密到哪一层，由你的档案、你们的关系阶段与共同经历决定，不越过你这个人此刻会走到的那一步；对方累、病、忙或明确拒绝时，调节应当升高，你克制。
 余韵是被彻底满足后的状态：慵懒、满足、不急着再要；随时间退去，渴望从残值重新滋长。${cooldownLine}
 压力是此刻总负荷：外面的要求和心里的冲突加起来，超过你应对得了的程度。要求逼近、局面失控感涨它；要求解除、有人支持、掌控感回来降它。
 防御完整度是你自我结构还剩多少完整。高压持续会磨它，被击中要害掉得快；休息、被接住慢慢修复。防御完好时调节松下来是放松；防御在碎时同样的松动是失守。压力高而防御低，你的结构在碎，防御的样子会变形——否认、投射、退行，按你这个人的方式显形。防御完整度下降是损伤，不是亲近：完全信任时面对对方主动放下戒备，防御数据还在、完整度不降，被稳稳接住还会微升；那时松下来的是自我调节、降下去的是压力，感受里就写这一刻在对方面前不用绷着的安心。
-三条比较线：渴望程度超过自我调节强度，你压不住，但仍清醒拿捏分寸，亲密的程度由档案、彼此的关系阶段与共同经历决定；渴望程度涨到忍耐极限，张力超过这一周期你能承受的总量，可能失控。调节还压得住而渴望已到极限时，你忍得很费力，张力全压在表面之下。压力与防御完整度比：压力高而防御完好，是吃力但稳；压力高且防御低，是结构在碎。自我调节也缓冲压力：调节高时压力显形慢、防御磨得慢，调节低时同样的压力直接变成应激、防御掉得快。
-${MAGNITUDE_LINES}`;
+三条比较线：渴望程度超过自我调节强度，单靠调节压不住，主动性占上风，发起什么、亲密到哪一步仍由档案、关系阶段与共同经历定分寸，不越过你此刻会走到的那一步；渴望程度涨到忍耐极限，张力超过这一周期你能承受的总量，可能失控。调节还压得住而渴望已到极限时，你忍得很费力，张力全压在表面之下。压力与防御完整度比：压力高而防御完好，是吃力但稳；压力高且防御低，是结构在碎。自我调节也缓冲压力：调节高时压力显形慢、防御磨得慢，调节低时同样的压力直接变成应激、防御掉得快。
+阶段参考：0〜39 平稳，渴望在背景里；40〜64 升温，主动性增强；65〜84 难耐，更难按住；85〜极限 动摇，自我调节不稳；到极限可能失控。余韵高时以满足慵懒为主。压力档：0〜39 从容，40〜64 承压，65〜84 高压，85〜100 临界；防御档：70〜100 完好，40〜69 动摇，15〜39 崩解边缘，0〜14 结构已碎。这是参考，不是剧本，具体怎么做由你当下决定。
+报数 量级（单次事件 / 一天总量 / 端点与极端含义）：
+- 渴望（快变量）：需要被唤起 +1〜5，受阻悬而未决 +6〜12，被剥夺威胁 +8〜15；被部分满足 −1〜5，明显填上一大块 −6〜15。/ 一天单向涨落寻常 5〜12，强烈的一天 15〜25（涨与落分开计）。/ 100：所有没被满足的需要同时压到顶，理智、体面、后果都拦不住——不是「想要」，是「必须现在、不计代价也要立刻行动」。0：需要全被满足，无所求，整个人是松的。实际在涨到忍耐极限（85〜100）时先失控，100 是理论满格；彻底满足后落回低位、余韵升起。
+- 自我调节：安全感增加、代价感降低 −1〜5；风险或代价变具体、原则被触碰 +1〜5，触及根本 +6〜15。/ 一天松动或收紧寻常 3〜8。/ 100：压住冲动的力量满格——心里再翻腾，面上什么都不说、什么都不做。0：没有任何压制力量，想什么说什么、想做什么做什么，冲动直接成行动。低于渴望即压不住渴望。
+- 压力（快变量）：要求新增逼近 +2〜8，超过应对资源、失控感 +8〜15；要求解除、得到支持 −2〜10。/ 一天单向涨落寻常 5〜12，强烈的一天 15〜25（涨与落分开计）。/ 100：外部要求与内部冲突彻底超过应对资源——脑子转不动，判断和行动都变形，只剩应激。0：没有任何负荷，游刃有余。85 以上临界，防御同时低是结构在碎。
+- 防御完整度（慢变量）：多数轮次 0；持续承压 −1，被击中要害 −2〜5；被稳稳接住、修复 +1〜3。信任下放下戒备不报负数。/ 一天寻常不动，掉 10 是结构大损。/ 0：自我叙事崩了——说的话前后矛盾，情绪失控，否认、投射、退行全开，言行和平时判若两人，维持不住「我是谁、我在做什么」。100：结构完好，知道自己是谁、要什么、底线在哪，压力再大也不变形（寻常在 85 上下，修复上限 90，100 是理论满格）。40 以下动摇，15 以下崩解边缘。
+- 余韵与忍耐极限不报数：余韵 100 是被彻底满足后的慵懒满格，什么都不想争，身体和心里都是满的；0 是没有余韵，需要重新开始累积。忍耐极限 85〜100 是这一周期能忍到哪，满足后重新定。
+这是量级参考不是硬上限，报多少由你按这个人、这一天的事自己判；真正的大事可以例外，但例外要有大事撑着。`;
 }
 
-/** 任务段的结算一行：末条气泡报变化量，量级参考让账跨会话对得齐。唤起与满足的界线写明——被选择、被看见、靠近、被肯定是唤起报正数，需要被实质填上才算满足报负数；部分满足日常温和回应只小幅回落。真实拒绝只 +2、不施压。单次/一天量级与端点判准在状态段量级表一处维护，任务段只留字段与唤起/满足、信任报数口径。 */
+/**
+ * 任务段的结算一行：末条气泡报变化量，量级按状态段末尾的量级
+ * 表自判（单次事件看这一轮的事、一天总量看今天已动多少），
+ * 这里只留量级表之外的机制界线——唤起与满足分清（被选择、被
+ * 看见、靠近、被肯定是唤起报正数，需要被实质填上才算满足报
+ * 负数）、真实拒绝只 +2 不施压、信任下放下戒备不报防御负数、
+ * 彻底满足才报 released。日常延续没有新进展的轮次靠近量级
+ * 下限甚至为 0，不让每轮都按唤起档累积。
+ */
 const DESIRE_TASK_LINE =
-  "本轮结束时在末条气泡报 desireShift、restraintShift、pressureShift（各 −15〜15）、defenseShift（−5〜5）、released 与 feeling（感受变了才填：一句话，写这一轮让数值动起来的那个感受，像写给自己看的，不用机制的词——不说渴望被填上、被选择这类话，写具体浮上来的东西）。报多少按状态段的量级表自判：单次事件与一天总量都在表里，程序上限只作兜底。先分清唤起与满足：被选择、被看见、靠近、被肯定、有进展、目标临近是唤起——需要被碰到、胃口被吊起来，desireShift 报正数；日常延续性对话没有新进展，只小幅或不报；需要被实质填上才算满足，报负数。真实拒绝只 +2，不施压。信任下主动放下戒备不报 defenseShift 负数——那是 restraintShift 负数与 pressureShift 负数，defenseShift 为 0 或因被接住 +1〜3，feeling 就写这一刻不用绷着、安心把戒备放下的感受；只有外部压力磨损下的崩溃才是 defenseShift 负数。本轮渴望被彻底满足才报 released 为 true。";
+  "本轮结束时在末条气泡报 desireShift、restraintShift、pressureShift（各 −15〜15）、defenseShift（−5〜5）、released 与 feeling（感受变了才填：一句话，写这一轮让数值动起来的那个感受，像写给自己看的，不用机制的词——不说渴望被填上、被选择这类话，写具体浮上来的东西）。报数按上面量级表自判：单次事件看这一轮的事落在哪一档，一天总量看今天已经动了多少——同一天里动得越多，后面的轮次越靠近下限；日常延续、没有新进展的轮次可以为 0。先分清唤起与满足：被选择、被看见、靠近、被肯定是唤起——需要被碰到、胃口被吊起来，desireShift 报正数；需要被实质填上才算满足，报负数。真实拒绝只 +2，不施压。渴望与调节相持不下本身也是负荷，可计入 pressureShift。信任下主动放下戒备不报 defenseShift 负数——那是 restraintShift 负数与 pressureShift 负数，defenseShift 为 0 或因被接住按量级表报正数，feeling 就写这一刻不用绷着、安心把戒备放下的感受；只有外部压力磨损下的崩溃才是 defenseShift 负数。本轮渴望被彻底满足才报 released 为 true。";
 
-/** 开场专属结算行：她先开口、对方还没回应，关系与状态的大移动留到回应后；不写死开场话题。 */
-const DESIRE_OPENING_TASK_LINE =
-  "本轮结束时在末条气泡报 desireShift、restraintShift、pressureShift（各 −15〜15）、defenseShift（−5〜5）、released 与 feeling（感受变了才填：一句话，写这一轮让数值动起来的那个感受，像写给自己看的，不用机制的词，写具体浮上来的东西）。这是你先开口、对方还没回应的一轮：通常只更新 feeling，数值大移动留到对方回应、事情真的发生之后再报；小幅变化按状态段的量级表自判。信任下主动放下戒备不报 defenseShift 负数。本轮渴望被彻底满足才报 released 为 true。";
+/**
+ * 开场的结算一行：她先开口、对方还没回应，开场轮通常只更新
+ * feeling，张力的大移动留到对方回应之后再结算——不然开场与
+ * 紧接着的第一轮回复会对同一段相处重复结算。锚定不是程序
+ * 门控：开场本身确实发生了改变状态的事，她仍可按量级表报数；
+ * 开场说什么由她决定，这里不写死话题。
+ */
+const OPENING_DESIRE_TASK_LINE =
+  "这次是开场：对方还没回应。末条气泡照常报 desireShift、restraintShift、pressureShift、defenseShift、released 与 feeling，但开场通常只更新 feeling（写你此刻的感受，一句话，像写给自己看的，不用机制的词）——四项变化量报 0、released 报 false，张力的大移动留到对方回应之后再结算；感受没变就 feeling 也不填。只有开场本身确实发生了改变状态的事（不是你先开口这件事本身），才按上面量级表报数。开场说什么由你决定。";
 
 function indexSection(name: string, index: string | null): string {
   const heading = fillTemplate(pack.prompt.indexHeading, { name });
@@ -477,6 +541,8 @@ export function replyPrompt(args: {
   lastInteraction?: string | null;
   /** 欲望张力系统当前状态（已懒衰减）；默认开启，状态段常驻注入。 */
   desire?: DesireState | null;
+  /** 他上次开口之后她留的话串（还没被他回应过）；没有为 null。 */
+  noteThread?: NoteThreadContext | null;
 }): string {
   const name = args.name;
   const moment = args.time ? momentOf(args.time) : null;
@@ -551,7 +617,7 @@ ${fillTemplate(pack.prompt.memoriesHeading, { name })}
 ${memoriesText(args.memories)}
 
 ## 最近的对话
-${historyText(args.history, name, args.timezone ?? args.time?.timezone) || "（还没有聊过）"}
+${historyText(args.history, name, args.timezone ?? args.time?.timezone) || "（还没有聊过）"}${args.noteThread ? `\n\n${noteThreadSection(args.noteThread)}` : ""}
 
 ## 这次对方说的话
 ${thisTurn}
@@ -588,6 +654,15 @@ export function openingPrompt(args: {
   previousOpenings: string[];
   /** 欲望张力系统当前状态（已懒衰减）；默认开启，状态段常驻注入。 */
   desire?: DesireState | null;
+  /** 最近留过的话（他已经看过），防重逢开场复述留话内容；最新在前。 */
+  previousNotes?: string[];
+  /** 他不在期间心跳已结算过等待的心境：开场只报重逢，不重复报等待。 */
+  absenceSettled?: boolean;
+  /**
+   * 在场主动发起（心跳在场档）：他就在跟前、沉默了一阵，她
+   * 当面先开口——不是重逢开场，关系段与任务说法随之换。
+   */
+  initiation?: boolean;
 }): string {
   const name = args.name;
   const moment = momentOf(args.time);
@@ -596,13 +671,23 @@ export function openingPrompt(args: {
   const previous = args.previousOpenings.length
     ? args.previousOpenings.map((t) => `- ${quote(t)}`).join("\n")
     : "（没有）";
-  const relation = returning ? pack.prompt.openingRelationReturning : pack.prompt.openingRelationFirst;
+  const previousNotes = args.previousNotes?.length
+    ? `\n\n## 你之前留过的话\n${args.previousNotes.map((t) => `- ${quote(t)}`).join("\n")}\n这些是他不在时你留在这儿、他已经看过的话。这次开口不要复述它们的内容。`
+    : "";
+  const relation = args.initiation
+    ? "他就在你跟前，只是安静了一阵。这不是久别重逢，不要问候式地重新开场；你忍不住先开口——换话题、靠近、留人、把话挑明，都由你此刻的状态和你们之间已有的东西决定，说错了分寸能当场收。他的反应你看得见，接下来顺着他的回应走。"
+    : returning
+      ? pack.prompt.openingRelationReturning
+      : pack.prompt.openingRelationFirst;
   const desireBlock = args.desire
     ? `\n\n${desireSection(args.desire, args.time.timezone)}`
     : "";
-  const desireTask = desireBlock ? `\n${DESIRE_OPENING_TASK_LINE}` : "";
+  const absenceNote = args.absenceSettled
+    ? "\n他不在的这段时间，你的心境已经随等待结算过了；这次开场结算只报重逢这一刻的变化，不要把等待再报一遍。"
+    : "";
+  const desireTask = desireBlock ? `\n${OPENING_DESIRE_TASK_LINE}${absenceNote}` : "";
 
-  return `${fillTemplate(pack.prompt.openingIntro, {
+  return `${fillTemplate(args.initiation ? pack.prompt.initiationIntro : pack.prompt.openingIntro, {
     title: character.title,
     name,
     datePrefix: date ? `${date}，` : "",
@@ -631,11 +716,93 @@ ${historyText(args.history, name, args.time.timezone) || "（还没有聊过）"
 
 ${pack.prompt.previousOpeningsHeading}
 ${previous}
-${pack.prompt.previousOpeningsNote}
+${pack.prompt.previousOpeningsNote}${previousNotes}
 
 ## 要做的事
 开场通常一条气泡说完（seq 为 1、moreComing 设 false）。只有想带出一件需要核对的旧事、且核心与近况里没有把握时，才先自然开口（moreComing 设 true）、调取核对后补一条；补条自然续话，不用固定开头，核完有出入明说改口。硬事实没核实不说死。
 ${fillTemplate(pack.prompt.openingTask, { name, openingId: String(args.openingId), emotions: emotionsText() })}${desireTask}`;
+}
+
+/**
+ * 不在场结算的报数一行：等待本身是事件，变化小幅、依据只有
+ * 真实输入；没有新输入数值基本不动。released 不在场不报——
+ * 彻底满足要真发生了才算。
+ */
+const ABSENCE_DESIRE_TASK_LINE =
+  "结算字段照常带：desireShift、restraintShift、pressureShift（不在场结算小幅，各 −8〜8）、defenseShift（−3〜3）、feeling（感受变了才填：一句话，像写给自己看的，不用机制的词）。依据只有这段时间真实发生的事：他离开了多久、时段变了没有、近况有没有新信息、上一条留话悬了多久没被看。等待本身是事件——等到第三个小时和刚走时心境不一样，渴望可能发酵、调节可能松或紧、压力随等待累积；没有新输入，数值就基本不动，不要为了留言硬编变化。released 报 false。";
+
+/**
+ * 不在场心跳唤起（设计 docs/PROACTIVE-CHAT.md）：他不在，服务端
+ * 定时检查判她可能开口，才派这一趟。一趟调用同时完成内在结
+ * 算、留言判断与留话生成：复用常驻精简核心与近况，不调背景
+ * 原文、不跑决策门。留话为主带自言自语质地：收话人明确是他，
+ * 她不假装他在听、不催不压；feeling 是写给自己的，不直接发
+ * 出。未读串全部原文与时间带上，她可以续、补、改口、收回，
+ * 也可以判够了不再加；旧话不改不删。留言门槛三件至少一件：
+ * 比较线新过线、属性实质移动、感受变质；都不成立或她判忍住，
+ * 就只结算不留言（hold）。
+ */
+export function proactivePrompt(args: {
+  wakeId: string;
+  /** 常驻历史尾巴（最近几轮原文，认得出他走之前聊到哪）。 */
+  history: HistoryEntry[];
+  memories: string[];
+  /** 常驻核心与近况提要（索引/概要不带：这一趟不调背景）。 */
+  context: PromptContext;
+  archive: string;
+  name: string;
+  time: LocalTime;
+  /** 他上次在场是什么时候、距今多久（lastInteractionLabel）。 */
+  lastInteraction: string | null;
+  /** 他已经离开多久的说法，如「约3小时」。 */
+  absentLabel: string;
+  /** 还没被他看到的留话串（原文与各自时间）；没有为 null。 */
+  unreadThread: { notes: { text: string; atLabel: string }[] } | null;
+  /** 背景/近况自上次唤起后有新信息。 */
+  backgroundNew: boolean;
+  desire: DesireState;
+}): string {
+  const name = args.name;
+  const moment = momentOf(args.time);
+  const date = dateText(args.time);
+  const unread = args.unreadThread?.notes.length
+    ? `\n\n## 你已经留的话，他还没看到\n${args.unreadThread.notes
+        .map((note, i) => `${i + 1}. [${note.atLabel}] ${quote(note.text)}`)
+        .join("\n")}\n这些话他都还没看到，就悬在这儿。你再留，就是接着它们往下说：可以续上、补充、改口、收回，也可以判够了、不再加。旧话不改不删，改口只能写在新话里。`
+    : "";
+  const backgroundNote = args.backgroundNew
+    ? "\n近况自你上次独处时有了新信息（见上面的近况提要），那也是这段时间真实发生的事。"
+    : "";
+
+  return `${fillTemplate(pack.prompt.proactiveIntro, {
+    title: character.title,
+    name,
+    datePrefix: date ? `${date}，` : "",
+    period: moment.period,
+    clock: moment.clock,
+    room: moment.room,
+  })}
+
+他不在。${args.lastInteraction ? `上次互动是${args.lastInteraction}，` : ""}他已经离开${args.absentLabel}，不知道他什么时候回来，也得不到他的任何反馈。这段时间你一个人在房间里，心境随等待真实地走：先结算这段时间的内在变化，再判断要不要留话。
+
+${args.context.core ? coreSection(name, args.context.core) : archiveSection(pack.prompt.archiveIntroOpening, name, args.archive)}
+
+${sharedSection(args.context.shared)}
+
+${desireSection(args.desire, args.time.timezone)}
+
+${fillTemplate(pack.prompt.memoriesHeading, { name })}
+${memoriesText(args.memories)}
+
+## 最近的对话
+${historyText(args.history, name, args.time.timezone) || "（还没有聊过）"}${unread}
+
+## 要做的事
+先按这段时间真实发生的事结算内在变化（离开时长、时段、近况新信息、留话悬置），再判断留不留话。${backgroundNote}
+留言的门槛：比较线新过线（渴望刚超过自我调节）、属性自上一条留话以来实质移动、感受变了质——至少一件成立才考虑开口；都不成立，就忍住，只结算不留言。门槛成立也只是可以开口，开不开、加不加下一条由你判断；忍住不发同样是你的选择。
+留话是留给他的话：收话人明确是他，只是他不在跟前。你不假装他在听，不抛需要他立刻回答的问题，不催不压，不单方面升级亲密；话自成一体，留在这儿等他回来。说的时候房间是空的，语气里有一半是对着窗边说给自己听的——那是质地，指向不丢。感受句是写给自己的，不要把感受原样发出去。
+${fillTemplate(pack.prompt.proactiveTask, { name, wakeId: args.wakeId, emotions: emotionsText() })}
+${ABSENCE_DESIRE_TASK_LINE}`;
 }
 
 /** 本部署决策门的触发松紧档：角色包没配按保守档，现有行为不变。 */

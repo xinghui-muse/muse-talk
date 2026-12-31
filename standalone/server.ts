@@ -280,6 +280,21 @@ void ingestBackgroundFile();
 // （refreshSharedMemory）在空间版由 Muse 本人读自己的记忆完成；
 // 独立版没有这份记忆来源，默认不自动提炼，配 SHARED_SYNC=1
 // 才让自备 LLM 按背景文件与上一份近况提炼。
+// 主动聊心跳（不在场档）：本地定时器每 30 分钟跑与空间版同一
+// 检查函数（proactiveHeartbeat 动作）——纯代码闸门，零模型调
+// 用，只有可能开口时才唤起 agent 留话。在场档由页面本地每 2
+// 分钟检查，随客户端代码走。PROACTIVE=0 关闭。
+if (process.env.PROACTIVE !== "0") {
+  setInterval(
+    () => {
+      void invoke("proactiveHeartbeat", {}).catch((err) =>
+        console.error("[proactive] 心跳失败：", err),
+      );
+    },
+    30 * 60_000,
+  );
+}
+
 const syncHours = Number(process.env.SYNC_HOURS ?? 0.5);
 if (syncHours > 0) {
   const tick = async () => {

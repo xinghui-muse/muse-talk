@@ -28,6 +28,20 @@ export const turns = sqliteTable("turns", {
   // （key 同为 opening:<id>，重放按 key 去重）。删轮删事件并
   // 重放剩余流水回退账目与感受。短应答不结算、为 null。
   desireEvent: text("desire_event"),
+  // 主动留话（kind 为 note，设计：muse-talk 仓库
+  // docs/PROACTIVE-CHAT.md）：不在场时她留的话，复用轮次记录
+  // 进聊天历史。threadId 是所属留话串（串里第一条的 id），
+  // readAt 是他翻到这一条读过的时刻，closedAt 是整串闭合
+  // （读完或他回话）的时刻、串里每条同值，noteEmotion 是留
+  // 话时她停在的表情（末句的表情，翻页时切回那一刻）。普通
+  // 轮次与开场轮这四列为 null。留话与心跳结算不算互动，不刷
+  // 新「距上次互动」；不在场结算的账本条目存 settings 的
+  // absence_events（条目带 noteTurnId 指回留话，删留话级联
+  // 清对应条目并重放，与删开场同口径）。
+  threadId: integer("thread_id"),
+  readAt: integer("read_at", { mode: "timestamp_ms" }),
+  closedAt: integer("closed_at", { mode: "timestamp_ms" }),
+  noteEmotion: text("note_emotion"),
   // 决策门判定记录（JSON 数组，见 talk.ts GateCheck）：每条正式
   // 回复末条气泡一笔——自判调取、决策门触发/未触发/失败、判出
   // 的历史断言要点与核验结果（用户发新一轮作废的记 expired
@@ -112,6 +126,11 @@ export const sharedMemories = sqliteTable("shared_memories", {
  * 常驻注入原文）、episode_last_job_date（上次提炼的对方本地
  * 日期，每天至多一趟的日期门）、episode_job_running_at（正在
  * 跑的提炼派发时刻）、episode_timezone（提炼与索引按它切日/月）。
+ * 主动留话的心跳状态也在 settings（proactive_state 一份 JSON：
+ * 上次心跳/唤起/留言、每日唤起计数、读过没回的冷却、他最后
+ * 进门的时刻与时区，见 server/src/proactive.ts），不在场结算
+ * 的账本条目存 absence_events（JSON 数组，与每轮流水同一本
+ * 账重放）。
  */
 export const settings = sqliteTable("settings", {
   key: text("key").primaryKey(),
