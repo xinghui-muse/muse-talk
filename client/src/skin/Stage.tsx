@@ -67,6 +67,9 @@ function countWord(n: number): string {
 // 直接用重读档，别在他看清前淡掉。
 const FADE_HOLD = 5_000;
 const FADE_HOLD_REREAD = 10_000;
+// 渐隐本身的时长（样式里 .bubble-unit.faded 同值）：留话气
+// 泡渐隐走完才报核心释放排队开场。
+const FADE_DURATION = 2_000;
 
 // 尖尾巴探出泡体的高度。她的玻璃层向上多占这一截、用户的
 // 气泡向下多留这一截，轮廓线把泡体和尾巴画成一个形状。
@@ -296,6 +299,7 @@ export function Stage({
   letter,
   onFlipLetter,
   onPlayLetter,
+  onLetterFaded,
 }: {
   mood: Mood;
   lines: string[];
@@ -311,6 +315,8 @@ export function Stage({
   letter: Letter | null;
   onFlipLetter: (direction: -1 | 1) => void;
   onPlayLetter: () => void;
+  /** 留话气泡渐隐走完报核心：排队开场这时才释放播放。 */
+  onLetterFaded: () => void;
 }) {
   const textRef = useRef<HTMLParagraphElement>(null);
   const userLinesRef = useRef<HTMLDivElement>(null);
@@ -410,6 +416,15 @@ export function Stage({
   // 派生出真正生效的渐隐：期限到了才带上渐隐类；新一轮刚
   // 开始、状态还没来得及重置的那一帧也不带着旧的渐隐上场。
   const bubbleFaded = lines.length > 0 && phase !== "active" && faded;
+
+  // 留话渐隐走完报核心释放排队开场：渐隐中途点画面唤回、
+  // 翻页、点播语音都会把 faded 重置，计时随之作废，开场继
+  // 续等下一趟渐隐走完。
+  useEffect(() => {
+    if (!letter || !bubbleFaded) return;
+    const timer = setTimeout(onLetterFaded, FADE_DURATION);
+    return () => clearTimeout(timer);
+  }, [letter, bubbleFaded, onLetterFaded]);
 
   // 用户的话一行一行累积在一个气泡里，行数多到超过气泡封顶
   // 就在泡内滚动，新一句永远贴着输入框可见；移除的行不触发

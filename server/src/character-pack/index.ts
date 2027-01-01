@@ -15,7 +15,7 @@ export const qinghePack: ServerCharacterPack = {
   sync: syncCopy,
   dispatchFailed: "没能把话递给 Muse",
   startOpeningDescription:
-    "用户刚进入空间时调用：需要她先开口时（首次进入、距上次互动超过 30 分钟或时段明显变化）请 Muse 的 agent 按当前时间、场景、历史与记忆现生成开场，文字通过 saveOpening 送回；不需要时 opening 为 null，页面直接回到上次对话状态。",
+    "用户刚进入空间时调用：需要她先开口时（首次进入、距上次互动超过 30 分钟或时段明显变化）请 Muse 的 agent 按当前时间、场景、历史与记忆现生成开场，文字通过 saveOpening 送回；不需要时 opening 为 null，页面直接回到上次对话状态。有未回应的留话串时 letter 一并返回信件式呈现，开场照常判定生成、排队等留话气泡渐隐完才播放，不互相压掉。",
   clearHistoryDescription: "清空和{{name}}的聊天记录，她记住的事保留。",
   // 她的嗓音：女声建议用 Mellow Saxophone（部署时定的 speaking
   // voice，见 docs/character-pack/GUIDE.md）；不想出声填 null，

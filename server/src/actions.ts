@@ -819,8 +819,10 @@ async function openNoteThread(ctx: Ctx): Promise<TurnRow[] | null> {
 /**
  * 还没被他回应的留话串（最新一串，且他上次开口在它之前）：
  * 信件呈现认它——读完闭合了也一样，他读过没回再回来，字幕
- * 还在、她等着，不生成新开场追问；他开口回话后串进历史，
- * 呈现自然结束。没有为 null。
+ * 还在、她等着；他开口回话后串进历史，呈现自然结束。没有
+ * 为 null。开场与留话并行（见 letterPresentation）：留话是
+ * 她不在场时说的话，开场是他回来她当面说的话，两个时刻不
+ * 互相压掉。
  */
 async function unansweredNoteThread(ctx: Ctx): Promise<TurnRow[] | null> {
   const db = ctx.db<typeof schema>();
@@ -844,6 +846,48 @@ async function latestNoteThreadSince(ctx: Ctx, afterMs: number): Promise<TurnRow
   if (!rows.length) return null;
   const threadId = rows.at(-1)?.threadId;
   return rows.filter((row) => row.threadId === threadId);
+}
+
+/**
+ * 进门呈现认什么：未回应的留话串照常信件式呈现，开场按原
+ * 机制判定、满足就生成排队，留话气泡渐隐走完才播放。排队
+ * 状态认 openings.played_at：这串留话之后生成、还没播的开
+ * 场（刷新回来）原样交回页面继续排队，不重复生成；已经播
+ * 过的开场在留话之后，说明她已经当面开口了，留话串不再信
+ * 件式呈现（thread 为 null），舞台回到她的最后一句话，之
+ * 后开场照常按间隔判定。排队开场只认新鲜的（生成在开场间
+ * 隔内）：隔太久还没播的开场话已经对不上此刻，走正常判定
+ * 重新生成。
+ */
+async function letterPresentation(
+  ctx: Ctx,
+): Promise<{ thread: TurnRow[] | null; queuedOpening: OpeningRow | null }> {
+  const thread = await unansweredNoteThread(ctx);
+  if (!thread) return { thread: null, queuedOpening: null };
+  const lastNoteAt = Math.max(...thread.map((note) => note.createdAt.getTime()));
+  const db = ctx.db<typeof schema>();
+  const [played] = await db
+    .select()
+    .from(schema.openings)
+    .where(isNotNull(schema.openings.playedAt))
+    .orderBy(desc(schema.openings.id))
+    .limit(1);
+  if (played && played.createdAt.getTime() > lastNoteAt)
+    return { thread: null, queuedOpening: null };
+  const [latest] = await db
+    .select()
+    .from(schema.openings)
+    .orderBy(desc(schema.openings.id))
+    .limit(1);
+  const queuedOpening =
+    latest &&
+    !latest.playedAt &&
+    latest.segments &&
+    latest.createdAt.getTime() > lastNoteAt &&
+    Date.now() - latest.createdAt.getTime() < OPENING_GAP
+      ? latest
+      : null;
+  return { thread, queuedOpening };
 }
 
 /** 闭合一串留话：每条落 closedAt，没读过的读过时刻一并补上（回话即读完）。 */
@@ -1373,10 +1417,16 @@ async function loadPromptContext(
   const coreHash = await loadSetting(ctx, "background_core_archive_hash");
   const coreFresh = core?.trim() && coreHash === archiveHash(renderArchive(sections)) ? core : null;
   const shared = await loadShared(ctx);
+  // 最后同步时间：近况快照的同步时刻与背景文件落存时刻取
+  // 晚者（同心跳的 backgroundSyncedAt 口径），作为事实进常
+  // 驻上下文，她自己判断近况新不新鲜。
+  const sharedSyncedAt = Number((await loadSetting(ctx, "shared_synced_at")) ?? 0) || null;
+  const syncedAtMs = Math.max(sharedSyncedAt ?? 0, background.syncedAt ?? 0) || null;
   return {
     core: coreFresh,
     index: index?.trim() ? index : null,
     shared: shared.map((row) => ({ topic: row.topic, text: row.text })),
+    syncedAt: syncedAtMs ? new Date(syncedAtMs) : null,
     episodes: await renderEpisodeIndex(ctx, timezone),
   };
 }
@@ -2042,7 +2092,7 @@ export const Actions = {
           ? false
           : (await loadDesireAdjustments(ctx)).some((a) => a.adjustedAt < oldestAt);
       const desire = await desireForPrompt(ctx);
-      const thread = await unansweredNoteThread(ctx);
+      const { thread } = await letterPresentation(ctx);
       return {
         turns: rows.reverse().map(toTurn),
         hasOlderTurns: older !== undefined || olderAdjustment,
@@ -2378,7 +2428,7 @@ export const Actions = {
     request: z.object(localTimeFields),
     response: z.object({
       opening: openingSchema.nullable(),
-      /** 还没闭合的留话串：有则信件式呈现、不生成新开场。 */
+      /** 信件式呈现的留话串；与开场并行，有留话不压开场。 */
       letter: letterSchema.nullable(),
     }),
     async handler(ctx, args) {
@@ -2386,15 +2436,19 @@ export const Actions = {
       // 他进来了：进门时刻与时区记下（唤起后回来复核认它；
       // 心跳在场判定认上次聊天，进门不算聊天）。
       await touchPresence(ctx, args.timezone);
-      // 未读留话优先于新开场：话已经在那儿等了他一阵，间隔与
-      // 时段变化都不例外，不生成新问候盖掉它（也省一次调用）。
-      const thread = await unansweredNoteThread(ctx);
-      if (thread) return { opening: null, letter: toLetter(thread) };
+      // 留话与开场两条线并行：留话串信件式呈现，开场照原机
+      // 制判定（间隔/时段），满足就生成、排队等留话气泡渐隐
+      // 走完才播放。已生成还没播的排队开场（刷新回来）原样
+      // 交回继续排队，不重复生成；她已经当面开过口（开场播
+      // 过在留话之后）留话串不再呈现，见 letterPresentation。
+      const { thread, queuedOpening } = await letterPresentation(ctx);
+      const letter = thread ? toLetter(thread) : null;
       const [latest] = await db.select().from(schema.openings).orderBy(desc(schema.openings.id)).limit(1);
       // 上一次开场还在生成中就接着等它，不重复派任务（页面重载、双开时）。
       if (latest && !latest.segments && latest.dispatched === 1 && Date.now() - latest.createdAt.getTime() < 180_000) {
-        return { opening: toOpening(latest), letter: null };
+        return { opening: toOpening(latest), letter };
       }
+      if (queuedOpening) return { opening: toOpening(queuedOpening), letter };
       const history = await db.select().from(schema.turns).orderBy(desc(schema.turns.createdAt), desc(schema.turns.id)).limit(HISTORY_TURNS);
       const memories = await db.select().from(schema.memories).orderBy(asc(schema.memories.id)).limit(MEMORY_LIMIT);
       const openingRows = await db.select().from(schema.openings).orderBy(desc(schema.openings.id)).limit(6);
@@ -2402,16 +2456,6 @@ export const Actions = {
         .filter((o) => o.segments)
         .slice(0, 3)
         .map((o) => (parseSegments(o.segments) ?? []).map((seg) => seg.text).join(""));
-      // 防重复参照带上最近留话：重逢开场不复述她留过的话。
-      const recentNotes = await db
-        .select()
-        .from(schema.turns)
-        .where(eq(schema.turns.kind, "note"))
-        .orderBy(desc(schema.turns.createdAt), desc(schema.turns.id))
-        .limit(3);
-      const previousNotes = recentNotes.map((note) =>
-        (parseSegments(note.segments) ?? []).map((seg) => seg.text).join(""),
-      );
       // 活动时间分开记：留话与心跳结算不算互动，开场间隔只认
       // 他真正在场的时间（用户轮次与开场）。
       const lastTurn = history.find((row) => row.kind !== "note");
@@ -2452,7 +2496,7 @@ export const Actions = {
         Date.now() - lastActivity.getTime() < OPENING_GAP &&
         (awaitingReply || !periodJumped(lastActivity, args))
       ) {
-        return { opening: null, letter: null };
+        return { opening: null, letter };
       }
       // 新开场生成：此前在途的决策门核验过期作废，不串到开场后面。
       await expirePendingGateChecks(ctx).catch(() => {});
@@ -2492,7 +2536,6 @@ export const Actions = {
             ? lastInteractionLabel(lastActivity, args.timezone)
             : null,
         previousOpenings,
-        previousNotes,
         // 等待期间心跳已结算过：开场只报重逢，不重复报等待。
         absenceSettled: lastActivity
           ? (await loadAbsenceEvents(ctx)).some(
@@ -2523,7 +2566,7 @@ export const Actions = {
           ? `${args.year}-${String(args.month).padStart(2, "0")}-${String(args.day).padStart(2, "0")}`
           : localDateKey(new Date(), args.timezone);
       await maybeDispatchDistillation(ctx, { timezone: args.timezone, todayKey }).catch(() => false);
-      return { opening: toOpening(updated ?? row), letter: null };
+      return { opening: toOpening(updated ?? row), letter };
     },
   }),
 
@@ -2696,6 +2739,25 @@ export const Actions = {
       const db = ctx.db<typeof schema>();
       const [row] = await db.select().from(schema.openings).where(eq(schema.openings.id, args.openingId)).limit(1);
       return { opening: row ? toOpening(row) : null };
+    },
+  }),
+
+  markOpeningPlayed: defineAction({
+    description: `开场真正开始呈现时页面调用，落 played_at：有未读留话时开场排队等留话气泡渐隐完才播放，播过之后留话串不再信件式呈现、刷新不重播开场；还没播的排队开场刷新回来继续排队、不重复生成。重复调用只认第一次。`,
+    request: z.object({ openingId: z.number().int().min(1) }),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      await db
+        .update(schema.openings)
+        .set({ playedAt: new Date() })
+        .where(
+          and(
+            eq(schema.openings.id, args.openingId),
+            sql`${schema.openings.playedAt} IS NULL`,
+          ),
+        );
+      return { ok: true };
     },
   }),
 
@@ -2975,7 +3037,7 @@ export const Actions = {
   }),
 
   startInitiation: defineAction({
-    description: `在场主动发起（心跳在场档）：页面本地检查全过（他沉默够久、没在输入/说话、${character.name}没在生成/播放、渴望超过自我调节）才调用；服务端复核比较线、沉默时长、发起冷却与未读留话优先，成立就现生成一段当面先开口的话（走开场通路逐句播放），不成立返回 opening 为 null。一段沉默至多一次由页面记，发起后冷却由服务端记。`,
+    description: `在场主动发起（心跳在场档）：页面本地检查全过（他沉默够久、没在输入/说话、${character.name}没在生成/播放、渴望超过自我调节）才调用；服务端复核比较线、沉默时长、发起冷却与留话呈现中不发起，成立就现生成一段当面先开口的话（走开场通路逐句播放），不成立返回 opening 为 null。一段沉默至多一次由页面记，发起后冷却由服务端记。`,
     request: z.object(localTimeFields),
     response: z.object({ opening: openingSchema.nullable() }),
     async handler(ctx, args) {
@@ -3035,12 +3097,6 @@ export const Actions = {
         .filter((o) => o.segments)
         .slice(0, 3)
         .map((o) => (parseSegments(o.segments) ?? []).map((seg) => seg.text).join(""));
-      const recentNotes = await db
-        .select()
-        .from(schema.turns)
-        .where(eq(schema.turns.kind, "note"))
-        .orderBy(desc(schema.turns.createdAt), desc(schema.turns.id))
-        .limit(3);
       const resident = await residentHistory(ctx, { timezone: args.timezone });
       const prompt = openingPrompt({
         openingId: row.id,
@@ -3063,9 +3119,6 @@ export const Actions = {
           ? lastInteractionLabel(new Date(lastActivity), args.timezone)
           : null,
         previousOpenings,
-        previousNotes: recentNotes.map((note) =>
-          (parseSegments(note.segments) ?? []).map((seg) => seg.text).join(""),
-        ),
         desire,
       });
       let dispatched = false;

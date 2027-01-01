@@ -45,6 +45,9 @@ export function Skin() {
     setLogRestored(false);
     setPanel(null);
   }, []);
+  // 留话渐隐走完报核心释放排队开场；引用稳定，Stage 的渐隐
+  // 计时不被重渲染重置。
+  const onLetterFaded = useCallback(() => talk.letterFaded(), []);
 
   useEffect(() => {
     document.title = pack.identity.title;
@@ -152,6 +155,7 @@ export function Skin() {
         letter={state.letter}
         onFlipLetter={(direction) => talk.flipLetter(direction)}
         onPlayLetter={() => talk.playLetterVoice()}
+        onLetterFaded={onLetterFaded}
       />
       <Composer state={state} />
 

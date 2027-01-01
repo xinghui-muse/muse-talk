@@ -70,6 +70,12 @@ export const openings = sqliteTable("openings", {
   // 决策门判定记录（JSON 数组，见 turns.gate_checks）：开场含
   // 历史断言同样过门，记录落在这里（开场轮镜像不重复记）。
   gateChecks: text("gate_checks"),
+  // 开场真正开始呈现的时刻（markOpeningPlayed 落）。有未读
+  // 留话时开场照常生成、排队等留话气泡渐隐完才播放：生成完
+  // 还没播（played_at 为空）刷新回来恢复排队、不重复生成；
+  // 已经播过（played_at 有值）留话串不再信件式呈现，舞台回
+  // 到她的最后一句话。普通开场播放开始时同样落这一笔。
+  playedAt: integer("played_at", { mode: "timestamp_ms" }),
 });
 
 /**

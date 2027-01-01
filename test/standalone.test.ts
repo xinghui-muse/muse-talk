@@ -1662,8 +1662,8 @@ describe("决策门", () => {
 });
 
 // ---- 主动聊（docs/PROACTIVE-CHAT.md 验收）----
-// 构造数据 + 假 agent 派发：便宜闸门零唤起、过线派发、未读串
-// 不重复生成开场、模拟几小时不在场调用与条数不超上限。时区选
+// 构造数据 + 假 agent 派发：便宜闸门零唤起、过线派发、留话与开场并行排队
+// 且刷新不重复生成、模拟几小时不在场调用与条数不超上限。时区选
 // 一个此刻约 14 点的 Etc/GMT 偏移，避开夜里静默，不碰真实数据。
 import {
   decideHeartbeat,
@@ -1734,7 +1734,7 @@ describe("主动聊心跳", () => {
     assert.equal(far.dispatches.length, 0);
   });
 
-  test("过线派发一趟，紧接着的心跳不重复唤起；留话后未读串挡住新开场", async () => {
+  test("过线派发一趟，紧接着的心跳不重复唤起；留话与开场并行排队", async () => {
     const space = makeSpace();
     seedProactive(space, { desire: 85, restraint: 40, absentMinutes: 180 });
     const r = await space.invoke("proactiveHeartbeat", {});
@@ -1754,11 +1754,45 @@ describe("主动聊心跳", () => {
     });
     assert.equal(saved.noted, true);
 
-    // 他回来：呈现未读留话串，不生成新开场、不再派发。
+    // 共享记忆最后同步时间落库，开场上下文带这一事实。
+    space.sqlite
+      .prepare(
+        "INSERT INTO settings (key, value) VALUES ('shared_synced_at', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+      )
+      .run(String(Date.now() - 42 * 60_000));
+
+    // 他回来：留话与开场并行——信件呈现留话串，开场照原机制
+    // 生成排队（等留话渐隐走完才播，页面侧），不互相压掉。
     const opened = await space.invoke("startOpening", openingArgs());
-    assert.equal(opened.opening, null);
     assert.equal(opened.letter?.notes.length, 1);
-    assert.equal(space.dispatches.length, 1, "未读串不重复生成开场");
+    assert.ok(opened.opening, "有留话也生成开场排队");
+    assert.equal(space.dispatches.length, 2);
+    assert.equal(space.dispatches[1]?.expectsAction, "saveOpening");
+    // 开场提示词只给事实：留话原文带时刻在历史里，不加行为指令。
+    const openingPrompt = space.dispatches[1]?.prompt ?? "";
+    assert.ok(openingPrompt.includes("温室里安静下来了"), "留话原文在开场上下文里");
+    assert.ok(!openingPrompt.includes("他正在读"), "不加他正在读之类指令");
+    assert.ok(!openingPrompt.includes("不要复述"), "不加不要复述之类指令");
+    assert.ok(openingPrompt.includes("最后同步于"), "最后同步时间作为事实进上下文");
+
+    await space.invoke("saveOpening", {
+      openingId: opened.opening.id,
+      seq: 1,
+      moreComing: false,
+      segments: [{ emotion: "neutral", text: "回来了。纸条看完了？" }],
+    });
+    // 排队期间刷新：同一开场继续排队、留话页照常，不重复生成。
+    const refreshed = await space.invoke("startOpening", openingArgs());
+    assert.equal(refreshed.opening?.id, opened.opening.id, "排队开场恢复同一条");
+    assert.equal(refreshed.letter?.notes.length, 1);
+    assert.equal(space.dispatches.length, 2, "刷新不重复生成开场");
+
+    // 开场播过之后：留话串不再信件式呈现，间隔内不另生成。
+    await space.invoke("markOpeningPlayed", { openingId: opened.opening.id });
+    const afterPlayed = await space.invoke("startOpening", openingArgs());
+    assert.equal(afterPlayed.letter, null, "播过后留话不再呈现");
+    assert.equal(afterPlayed.opening, null);
+    assert.equal(space.dispatches.length, 2);
   });
 
   test("最近进过页面但上次聊天已超 30 分钟：心跳不被 present 挡", async () => {

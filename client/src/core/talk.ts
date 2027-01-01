@@ -648,6 +648,27 @@ class TalkStore {
   // ----- 主动聊 -----
   /** getState 带回的未闭合留话串（还没决定呈现时先放这儿）。 */
   private openLetter: Omit<Letter, "index"> | null = null;
+  /**
+   * 排队等留话气泡渐隐的开场：有未回应的留话时开场照常按原
+   * 机制生成，气泡先攒在这里不出声，留话渐隐走完才逐句播
+   * 放；翻页、点播留话语音都重置停留，开场继续等。他一开口
+   * （发送或语音定稿）排队开场作废，走连续对话打断：没播的
+   * 全文记成没听见，随回复派发带上。openingGenerating 在排
+   * 队期间保持置位（在场发起、重播、派发都认它让位），但舞
+   * 台不进等待态——留话呈现与普通气泡同一套回落渐隐。
+   */
+  private queuedOpening: {
+    openingId: number;
+    bubbles: Bubble[];
+    generationDone: boolean;
+    released: boolean;
+    gatePending: boolean;
+  } | null = null;
+  /** 留话气泡渐隐已走完（Stage 报进来）；面板开着或页面在后
+   *  台时释放先欠着，回来再播，不在看不见的地方开口。 */
+  private letterFadeDone = false;
+  /** 已报过 markOpeningPlayed 的开场 id，一次开场只报一次。 */
+  private openingPlayedMarkedFor: number | null = null;
   /** 面板开着（他在看历史/设置）：在场档不发起，皮肤报进来。 */
   private panelOpen = false;
   /** 这段沉默从何时起算（他最后活动或她最后说完）；在场档认它。 */
@@ -860,6 +881,12 @@ class TalkStore {
   private backInView() {
     const hiddenAt = this.hiddenAt;
     this.hiddenAt = null;
+    // 留话已渐隐、排队开场欠着没播（切后台或面板挡着）：回
+    // 到前台先把她的话放出来，不等久别判定。
+    if (this.queuedOpening && !this.queuedOpening.released && this.letterFadeDone) {
+      this.tryReleaseQueuedOpening();
+      if (!this.queuedOpening || this.queuedOpening.released) return;
+    }
     if (!hiddenAt || Date.now() - hiddenAt < REOPEN_AFTER) return;
     if (!this.state.loaded || this.state.mood !== "idle" || this.state.waitingFor) return;
     if (this.round || this.playQueue.length || this.playingJob) return;
@@ -967,31 +994,25 @@ class TalkStore {
     try {
       const { opening, letter } = await api.startOpening(this.localTime());
       if (epoch !== this.epoch) return;
-      // 未读留话优先：信件式呈现，不生成新开场。他已经开口
-      // 说话了就先接他的话，串随回话在服务端闭合。
-      if (letter) {
-        this.openingGenerating = false;
-        this.openLetter = letter;
-        if (this.round) {
-          this.maybeDispatchRound();
-        } else {
-          this.enterLetter(letter);
-        }
-        return;
-      }
+      // 两条线并行：留话串先信件式呈现，开场（服务端按原机
+      // 制判定生成）排队等留话气泡渐隐走完才播放。他已经开
+      // 口说话了就不呈现留话，排队开场按打断作废（playOpening
+      // 里认 round），串随回话在服务端闭合。
+      this.openLetter = letter;
+      if (letter && !this.round) this.enterLetter(letter);
       if (!opening) {
         this.openingGenerating = false;
-        this.restoreLastTurn();
+        if (!letter) this.restoreLastTurn();
         this.maybeDispatchRound();
         return;
       }
       if (!opening.dispatched && !opening.segments) {
         this.openingGenerating = false;
-        this.openingFallback();
+        if (!letter) this.openingFallback();
         this.maybeDispatchRound();
         return;
       }
-      await this.playOpening(opening, epoch);
+      await this.playOpening(opening, epoch, { queueBehindLetter: !!letter });
     } catch {
       if (epoch !== this.epoch) return;
       this.openingGenerating = false;
@@ -1002,22 +1023,118 @@ class TalkStore {
     }
   }
 
+  /** 一条开场气泡入播放队列；第一条入队即算她当面开口了，
+   *  报服务端落 played_at（排队恢复与留话呈现认它）。 */
+  private enqueueOpeningBubble(openingId: number, bubble: Bubble, seenAt: number) {
+    if (this.openingPlayedMarkedFor !== openingId) {
+      this.openingPlayedMarkedFor = openingId;
+      void api.markOpeningPlayed({ openingId }).catch(() => {});
+    }
+    this.enqueueJob({
+      kind: "opening",
+      group: `opening:${openingId}`,
+      segments: bubble.segments,
+      turnId: null,
+      openingId,
+      voiceKey: `opening:${openingId}:${bubble.seq}`,
+      trace: {
+        label: `opening:${openingId}:${bubble.seq}`,
+        sendAt: this.openingSentAt,
+        replySeenAt: seenAt,
+      },
+      gapBefore: bubble.seq > 1,
+    });
+  }
+
+  /**
+   * 留话气泡渐隐走完（Stage 报进来）：排队开场可以释放了。
+   * 面板开着或页面在后台时先欠着（letterFadeDone 记下），回
+   * 到跟前再播；翻页、点播留话语音会重置停留，渐隐重新走，
+   * 这里不会提前收到。
+   */
+  letterFaded() {
+    if (!this.state.letter) return;
+    this.letterFadeDone = true;
+    this.tryReleaseQueuedOpening();
+  }
+
+  /** 释放排队开场：离开信件呈现，攒下的气泡逐条入队逐句播；
+   *  还在生成就先转等待小点，后到的气泡直接入队接着播。 */
+  private tryReleaseQueuedOpening() {
+    const queued = this.queuedOpening;
+    if (!queued || queued.released || !this.letterFadeDone) return;
+    if (this.panelOpen || document.visibilityState !== "visible") return;
+    if (this.round) return; // 他已开口，排队开场走打断作废，不释放
+    queued.released = true;
+    this.letterFadeDone = false;
+    this.exitLetter();
+    this.wake();
+    const bubbles = [...queued.bubbles].sort((a, b) => a.seq - b.seq);
+    if (!bubbles.length)
+      this.set({ mood: "waiting", waitingFor: "opening", emotion: "neutral", lines: [], notice: null });
+    const seenAt = Date.now();
+    for (const bubble of bubbles) this.enqueueOpeningBubble(queued.openingId, bubble, seenAt);
+    if (queued.generationDone) {
+      this.queuedOpening = null;
+      this.openingGenerating = false;
+      // 决策门补条等到释放才开始静默轮询，免得补条抢在留话
+      // 和开场正文前面冒出来；已落下的补条轮询第一趟就接上。
+      if (queued.gatePending) {
+        this.watchGateSupplement({
+          kind: "opening",
+          id: queued.openingId,
+          knownSeqs: new Set(bubbles.map((bubble) => bubble.seq)),
+          token: this.openingGateToken,
+        });
+      }
+      this.maybeDispatchRound();
+      this.maybeFinish();
+    }
+  }
+
   /**
    * 播放一段她先开口的话（开场或在场主动发起共用）：逐条轮询
    * 气泡、逐条入播放队列，决策门补条后台静默追加。调用前
-   * openingGenerating 已置位。
+   * openingGenerating 已置位。有未回应的留话时 queueBehindLetter：
+   * 气泡先攒进排队不出声，舞台留给信件呈现，留话渐隐走完才
+   * 释放逐句播；他已经开口了排队开场直接按打断作废。
    */
   private async playOpening(
     opening: NonNullable<Awaited<ReturnType<typeof api.startOpening>>["opening"]>,
     epoch: number,
+    opts: { queueBehindLetter?: boolean } = {},
   ) {
+    const queued = opts.queueBehindLetter
+      ? {
+          openingId: opening.id,
+          bubbles: [] as Bubble[],
+          generationDone: false,
+          released: false,
+          gatePending: false,
+        }
+      : null;
+    if (queued) {
+      this.queuedOpening = queued;
+      if (!this.round) this.pendingOpeningInterrupt = null;
+      if (this.round) {
+        // 开场生成/返回之前他已经开口：排队开场不播，全文记
+        // 没听见，生成完随回复派发带上。
+        this.openingPlaybackStopped = true;
+        this.pendingOpeningInterrupt = {
+          openingId: opening.id,
+          presentedText: "",
+          round: this.round,
+        };
+      }
+    }
     try {
-      if (!this.playingJob && !this.playQueue.length) sound.clearVoice();
+      if (!queued && !this.playingJob && !this.playQueue.length) sound.clearVoice();
       this.openingId = opening.id;
       this.openingText = "";
       this.openingPresentedText = "";
-      this.pendingOpeningInterrupt = null;
-      this.set({ mood: "waiting", waitingFor: "opening", emotion: "neutral", lines: [], notice: null });
+      if (!queued) this.pendingOpeningInterrupt = null;
+      if (!queued)
+        this.set({ mood: "waiting", waitingFor: "opening", emotion: "neutral", lines: [], notice: null });
       // 开场也走多条气泡：逐条轮询到、逐条入播放队列，自判补条
       // 接着播、等待态保持到末条或超时；决策门后台核验不算等
       // 待——快段落下开场即完成，补条后台静默轮询、到了自然
@@ -1040,20 +1157,14 @@ class TalkStore {
           if (played.has(bubble.seq)) continue;
           played.add(bubble.seq);
           if (!this.openingPlaybackStopped) {
-            this.enqueueJob({
-              kind: "opening",
-              group: `opening:${opening.id}`,
-              segments: bubble.segments,
-              turnId: null,
-              openingId: opening.id,
-              voiceKey: `opening:${opening.id}:${bubble.seq}`,
-              trace: {
-                label: `opening:${opening.id}:${bubble.seq}`,
-                sendAt: this.openingSentAt,
-                replySeenAt: seenAt,
-              },
-              gapBefore: bubble.seq > 1,
-            });
+            if (queued && !queued.released) {
+              // 排队中：气泡攒下不出声，留话渐隐走完释放时
+              // 逐条入队（语音已在上面预热合成，不出声）。
+              if (!queued.bubbles.some((b) => b.seq === bubble.seq))
+                queued.bubbles.push(bubble);
+            } else {
+              this.enqueueOpeningBubble(opening.id, bubble, seenAt);
+            }
           }
           deadline = Date.now() + MORE_TIMEOUT;
         }
@@ -1072,8 +1183,9 @@ class TalkStore {
         if (result?.opening) current = result.opening;
       }
       if (epoch !== this.epoch) return;
-      this.openingGenerating = false;
       if (deleted) {
+        this.openingGenerating = false;
+        if (this.queuedOpening === queued) this.queuedOpening = null;
         // 被删的开场不兜底、也不另开场，舞台已由 deleteTurn
         // 清掉；生成期间排队说的话照常派回复。
         await this.refreshTurns();
@@ -1086,11 +1198,24 @@ class TalkStore {
         // 生成期间被打断的开场：全文到齐了，把没听见的尾巴记
         // 进这一轮，紧接着的合并派发就带上。
         this.finalizePendingOpeningInterrupt();
+        if (queued && !queued.released && !this.openingPlaybackStopped) {
+          // 生成完了还排着队：openingGenerating 保持置位让其
+          // 他通路让位，舞台仍是留话呈现；留话已经渐隐走完
+          // 就立刻释放，没走完等 Stage 报渐隐完成。决策门补
+          // 条等释放时再开始轮询，不抢在前面。
+          queued.generationDone = true;
+          queued.gatePending = isGatePending(current);
+          this.tryReleaseQueuedOpening();
+          return;
+        }
+        this.openingGenerating = false;
+        if (this.queuedOpening === queued) this.queuedOpening = null;
         this.maybeDispatchRound();
         this.maybeFinish();
         // 决策门还在后台核验：静默轮询补条，不占思考态；用户
-        // 已开口（计数变了）轮询自己停、补条过期作废。
-        if (isGatePending(current)) {
+        // 已开口（计数变了）轮询自己停、补条过期作废。排队开
+        // 场被他开口打断作废的，补条同样过期不追加。
+        if (isGatePending(current) && !this.openingPlaybackStopped) {
           this.watchGateSupplement({
             kind: "opening",
             id: opening.id,
@@ -1099,13 +1224,18 @@ class TalkStore {
           });
         }
       } else {
-        this.openingFallback();
+        this.openingGenerating = false;
+        if (this.queuedOpening === queued) this.queuedOpening = null;
+        // 排队开场没生成出来：留话还在呈现就留着信件，不拿兜
+        // 底句盖掉它；他已经开口的照常派回复。
+        if (!this.state.letter) this.openingFallback();
         this.maybeDispatchRound();
       }
     } catch {
       if (epoch !== this.epoch) return;
       this.openingGenerating = false;
-      this.openingFallback();
+      if (this.queuedOpening === queued) this.queuedOpening = null;
+      if (!this.state.letter) this.openingFallback();
       this.maybeDispatchRound();
     }
   }
@@ -1168,8 +1298,9 @@ class TalkStore {
    * 字行是气泡组件的一部分，随气泡本体一起渐隐、点画面一起
    * 唤回重读）。语音不
    * 自动播，点气泡才播当前条，翻页与点播都重置停留。呈现到
-   * 的那条即算读过，报服务端落已读（整串读完随之闭合，呈现
-   * 本身留在画面上直到他开口或离开）。
+   * 的那条即算读过，报服务端落已读（整串读完随之闭合）。开
+   * 场并行生成排队，气泡渐隐走完才当面开口；呈现留在画面上
+   * 直到他开口、或排队开场释放播放。
    */
   private enterLetter(letter: Omit<Letter, "index">) {
     if (!letter.notes.length) return;
@@ -1200,6 +1331,9 @@ class TalkStore {
   private showLetterNote(letter: Letter) {
     const note = letter.notes[letter.index];
     if (!note) return;
+    // 每次呈现（进门、翻页、删条停到相邻条）停留重新起算，
+    // 排队开场继续等这一趟渐隐走完。
+    this.letterFadeDone = false;
     this.shownTurnId = note.id;
     this.silenceSince = Date.now();
     this.set({
@@ -1246,6 +1380,8 @@ class TalkStore {
     const letter = this.state.letter;
     const note = letter?.notes[letter.index];
     if (!note) return;
+    // 点播重置停留，排队开场继续等。
+    this.letterFadeDone = false;
     this.wake();
     this.set({ emotion: this.letterEmotion(note) });
     sound.enqueue(
@@ -1266,10 +1402,14 @@ class TalkStore {
     saveLetterView(null);
   }
 
-  /** 面板开关报进来：在场档检查认它（他在看面板不发起）。 */
+  /** 面板开关报进来：在场档检查认它（他在看面板不发起）；
+   *  留话已渐隐、排队开场欠着的，面板关上就释放播放。 */
   notePanelOpen(open: boolean) {
     this.panelOpen = open;
-    if (!open) this.silenceSince = Date.now();
+    if (!open) {
+      this.silenceSince = Date.now();
+      this.tryReleaseQueuedOpening();
+    }
   }
 
   /**
@@ -1640,6 +1780,34 @@ class TalkStore {
       notice: null,
     });
     this.persistRound();
+    // 排队等留话渐隐的开场还没播他就开口：作废不播，没播的
+    // 全文记成没听见随回复派发带上（连续对话打断同一套）。
+    // 生成完了立刻记、回复马上派；还在生成就等全文到齐补记
+    // 再派（playOpening 收尾），舞台先转等待他的回复。
+    if (this.queuedOpening && !this.queuedOpening.released) {
+      const queued = this.queuedOpening;
+      this.openingPlaybackStopped = true;
+      this.letterFadeDone = false;
+      if (queued.generationDone) {
+        this.queuedOpening = null;
+        this.openingGenerating = false;
+        this.recordInterruptedNote(round, "", this.openingText);
+        this.persistRound();
+      } else {
+        this.pendingOpeningInterrupt = {
+          openingId: queued.openingId,
+          presentedText: "",
+          round,
+        };
+        this.set({
+          mood: "waiting",
+          waitingFor: "reply",
+          emotion: "thinking",
+          lines: [],
+          speakingTurn: null,
+        });
+      }
+    }
     // 开口打断：正式回复/开场/重播正在播放或排队就让位。打断
     // 本身可能已经走 transitionAfterPlayback 把累积段落合并派
     // 出去了（下面 generating 检查会拦住重复派发）；下一条响应
@@ -2355,6 +2523,8 @@ class TalkStore {
     this.round = null;
     this.persistedRound = null;
     this.openingGenerating = false;
+    this.queuedOpening = null;
+    this.letterFadeDone = false;
     this.pendingOpeningInterrupt = null;
     this.gateWatches.clear();
     this.draftActive = false;
@@ -2421,7 +2591,8 @@ class TalkStore {
       olderTurns: this.state.olderTurns.filter((t) => t.id !== turnId),
     });
     // 删的是正在呈现的留话串里的一条：串里移除，停到相邻一条；
-    // 删光了就离开信件呈现、舞台回到安静。
+    // 删光了就离开信件呈现，排队开场随即释放播放（没删光停留
+    // 重新起算，开场继续等）。
     const letter = this.state.letter;
     if (letter && letter.notes.some((note) => note.id === turnId)) {
       const notes = letter.notes.filter((note) => note.id !== turnId);
@@ -2430,6 +2601,8 @@ class TalkStore {
         this.exitLetter();
         this.shownTurnId = null;
         this.set({ mood: "idle", waitingFor: null, speakingTurn: null, lines: [] });
+        this.letterFadeDone = true;
+        this.tryReleaseQueuedOpening();
       } else {
         const index = Math.min(letter.index, notes.length - 1);
         this.openLetter = { threadId: letter.threadId, notes };
@@ -2471,15 +2644,28 @@ class TalkStore {
       this.openingPresentedText = "";
       this.openingId = null;
     }
+    // 删的是排队等留话渐隐的开场：排队作废，留话呈现原样不
+    // 动；生成完了就把生成标志一并放下，还在生成的轮询会认
+    // 记录没了收尾。
+    const queuedDeleted =
+      openingId !== null &&
+      this.queuedOpening?.openingId === openingId &&
+      !this.queuedOpening.released;
+    if (queuedDeleted) {
+      if (this.queuedOpening?.generationDone) this.openingGenerating = false;
+      this.queuedOpening = null;
+      this.letterFadeDone = false;
+    }
     // 舞台上呈现的正是被删的这轮才清气泡：重进时全文呈现的
     // 开场（shownTurnId）、重播中（speakingTurn）、刚开场正在
     // 播或播完停留在舞台上的最新开场。删旧开场时舞台原样。
     const stageShowsDeleted =
-      this.shownTurnId === turnId ||
-      this.state.speakingTurn === turnId ||
-      playingMatches ||
-      queuedMatches ||
-      (currentOpening && wasLast);
+      !queuedDeleted &&
+      (this.shownTurnId === turnId ||
+        this.state.speakingTurn === turnId ||
+        playingMatches ||
+        queuedMatches ||
+        (currentOpening && wasLast));
     if (stageShowsDeleted) {
       sound.clearVoice();
       this.shownTurnId = null;
@@ -2501,11 +2687,19 @@ class TalkStore {
     void this.runPlayback();
   }
 
+  /** 开场占着舞台生成/播放中；排队等留话渐隐的开场不占舞台，
+   *  留话呈现的回落与渐隐照常走，等待态也不显示开场。 */
+  private openingOnStage(): boolean {
+    return (
+      this.openingGenerating && !(this.queuedOpening && !this.queuedOpening.released)
+    );
+  }
+
   /** 等待态该显示什么：响应在生成、开场在生成、还是队列里
    *  下一条气泡的种类。 */
   private nextWaitingFor(): WaitingFor {
     if (this.round?.generating) return "reply";
-    if (this.openingGenerating) return "opening";
+    if (this.openingOnStage()) return "opening";
     // 决策门补条排队/播放不算等待：它自然追加，不显示思考。
     const next = this.playQueue.find((job) => !job.gateSupplement) ??
       (this.playingJob?.gateSupplement ? undefined : this.playingJob);
@@ -2703,12 +2897,12 @@ class TalkStore {
    *  落；生成失败留着的话不挡表情回落。 */
   private scheduleRest() {
     if (this.state.mood !== "idle" || this.state.resting || this.state.rested) return;
-    if (this.playingJob || this.playQueue.length || this.round?.generating || this.openingGenerating) return;
+    if (this.playingJob || this.playQueue.length || this.round?.generating || this.openingOnStage()) return;
     if (this.round && !this.round.blocked) return;
     clearTimeout(this.restTimer);
     this.restTimer = setTimeout(() => {
       if (this.state.mood !== "idle" || this.state.resting || this.state.rested) return;
-      if (this.playingJob || this.playQueue.length || this.round?.generating || this.openingGenerating) return;
+      if (this.playingJob || this.playQueue.length || this.round?.generating || this.openingOnStage()) return;
       if (this.round && !this.round.blocked) return;
       // 语音还在播（或排队等解锁）就不回落，她还在说话；
       // 播完时 sound 的通知会重新起算这个计时。

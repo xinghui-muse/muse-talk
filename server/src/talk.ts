@@ -315,6 +315,12 @@ export type PromptContext = {
   /** 近况提要（共享近况快照，按重要程度排序）。 */
   shared: { topic: string; text: string }[];
   /**
+   * 近况与背景最后同步的时刻（shared_synced_at 与背景文件
+   * 落存时刻取晚者）；还没同步过为 null。常驻上下文里只给
+   * 这一事实，她自己判断近况新不新鲜，不加行为指令。
+   */
+  syncedAt: Date | null;
+  /**
    * 聊天历史概要索引整段（背景目录之后常驻，见 episodes.ts
    * renderEpisodeIndex）；还没有概要卡片时为 null，不出现这一段。
    */
@@ -357,9 +363,16 @@ function coreSection(name: string, core: string): string {
   return `${heading}\n${intro}\n\n${core.trim()}`;
 }
 
-function sharedSection(shared: PromptContext["shared"]): string {
-  const items = shared.length ? shared.map((item) => `- ${quote(item.text)}`).join("\n") : "（近况还没同步过来）";
-  return `## 近况提要\n对方最近在做的事、其他空间的进展、答应过的事，条目带时间感，能分清哪件新鲜、哪件已经是旧事。聊到相关时自然带出来，不用逐条汇报，也不用提这些是怎么来的。\n${items}`;
+function sharedSection(context: PromptContext, timezone?: string): string {
+  const items = context.shared.length
+    ? context.shared.map((item) => `- ${quote(item.text)}`).join("\n")
+    : "（近况还没同步过来）";
+  // 最后同步时间只作事实给出（绝对时间，按对方时区换算；
+  // 时区缺失给 ISO 原值），近况新不新鲜由她自己判断。
+  const synced = context.syncedAt
+    ? `\n近况与背景最后同步于${absoluteMomentLabel(context.syncedAt, timezone) ?? context.syncedAt.toISOString()}。`
+    : "";
+  return `## 近况提要\n对方最近在做的事、其他空间的进展、答应过的事，条目带时间感，能分清哪件新鲜、哪件已经是旧事。聊到相关时自然带出来，不用逐条汇报，也不用提这些是怎么来的。${synced}\n${items}`;
 }
 
 /**
@@ -609,7 +622,7 @@ export function replyPrompt(args: {
 
 ${args.context.core ? coreSection(name, args.context.core) : archiveSection(pack.prompt.archiveIntro, name, args.archive)}
 
-${sharedSection(args.context.shared)}${desireBlock}
+${sharedSection(args.context, args.timezone ?? args.time?.timezone)}${desireBlock}
 
 ${indexSection(name, args.context.index)}${args.context.episodes ? `\n\n${args.context.episodes}` : ""}
 
@@ -654,8 +667,6 @@ export function openingPrompt(args: {
   previousOpenings: string[];
   /** 欲望张力系统当前状态（已懒衰减）；默认开启，状态段常驻注入。 */
   desire?: DesireState | null;
-  /** 最近留过的话（他已经看过），防重逢开场复述留话内容；最新在前。 */
-  previousNotes?: string[];
   /** 他不在期间心跳已结算过等待的心境：开场只报重逢，不重复报等待。 */
   absenceSettled?: boolean;
   /**
@@ -671,9 +682,9 @@ export function openingPrompt(args: {
   const previous = args.previousOpenings.length
     ? args.previousOpenings.map((t) => `- ${quote(t)}`).join("\n")
     : "（没有）";
-  const previousNotes = args.previousNotes?.length
-    ? `\n\n## 你之前留过的话\n${args.previousNotes.map((t) => `- ${quote(t)}`).join("\n")}\n这些是他不在时你留在这儿、他已经看过的话。这次开口不要复述它们的内容。`
-    : "";
+  // 她留过的话在常驻历史里带留话时刻原样出现（historyText
+  // 的 note 行），事实给够即可；怎么接自己的留话是人物判断，
+  // 提示词不另加行为指令。
   const relation = args.initiation
     ? "他就在你跟前，只是安静了一阵。这不是久别重逢，不要问候式地重新开场；你忍不住先开口——换话题、靠近、留人、把话挑明，都由你此刻的状态和你们之间已有的东西决定，说错了分寸能当场收。他的反应你看得见，接下来顺着他的回应走。"
     : returning
@@ -704,7 +715,7 @@ ${relation}
 
 ${args.context.core ? coreSection(name, args.context.core) : archiveSection(pack.prompt.archiveIntroOpening, name, args.archive)}
 
-${sharedSection(args.context.shared)}${desireBlock}
+${sharedSection(args.context, args.time.timezone)}${desireBlock}
 
 ${indexSection(name, args.context.index)}${args.context.episodes ? `\n\n${args.context.episodes}` : ""}
 
@@ -716,7 +727,7 @@ ${historyText(args.history, name, args.time.timezone) || "（还没有聊过）"
 
 ${pack.prompt.previousOpeningsHeading}
 ${previous}
-${pack.prompt.previousOpeningsNote}${previousNotes}
+${pack.prompt.previousOpeningsNote}
 
 ## 要做的事
 开场通常一条气泡说完（seq 为 1、moreComing 设 false）。只有想带出一件需要核对的旧事、且核心与近况里没有把握时，才先自然开口（moreComing 设 true）、调取核对后补一条；补条自然续话，不用固定开头，核完有出入明说改口。硬事实没核实不说死。
@@ -787,7 +798,7 @@ export function proactivePrompt(args: {
 
 ${args.context.core ? coreSection(name, args.context.core) : archiveSection(pack.prompt.archiveIntroOpening, name, args.archive)}
 
-${sharedSection(args.context.shared)}
+${sharedSection(args.context, args.time.timezone)}
 
 ${desireSection(args.desire, args.time.timezone)}
 
@@ -923,7 +934,7 @@ ${args.assertions.map((a) => `- ${quote(a)}`).join("\n")}
 
 ${args.context.core ? coreSection(name, args.context.core) : archiveSection(pack.prompt.archiveIntro, name, args.archive)}
 
-${sharedSection(args.context.shared)}
+${sharedSection(args.context)}
 
 ${indexSection(name, args.context.index)}${args.context.episodes ? `\n\n${args.context.episodes}` : ""}
 
